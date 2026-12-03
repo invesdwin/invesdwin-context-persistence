@@ -45,35 +45,9 @@ public abstract class ADelegateDailyDownloadRangeTableRequest<K, V>
             synchronized (this) {
                 try {
                     if (shouldUpdate()) {
-                        beforeUpdate();
-                        final ICloseableIterator<V> reader = getIterator();
-                        final Instant start = new Instant();
-                        log.info("Starting indexing [%s] ...", getDownloadFileName());
-                        final LoopInterruptedCheck loopCheck = new LoopInterruptedCheck(Duration.ONE_SECOND);
-                        try (Batch<K, V> batch = table.newBatch()) {
-                            int count = 0;
-                            try {
-                                while (true) {
-                                    final V value = reader.next();
-                                    final K key = extractKey(value);
-                                    batch.put(key, value);
-                                    count++;
-                                    if (count >= ADelegateRangeTable.DEFAULT_BATCH_FLUSH_INTERVAL) {
-                                        batch.flush();
-                                        if (loopCheck.check()) {
-                                            printProgress("Indexing [" + getDownloadFileName() + "]", start, count);
-                                        }
-                                    }
-                                }
-                            } catch (final NoSuchElementException e) {
-                                //end reached
-                            }
-                            if (count > 0) {
-                                batch.flush();
-                            }
-                        }
-                        afterUpdate();
-                        log.info("Finished indexing [%s] after: %s", getDownloadFileName(), start);
+                        //one retry against a fresh request when the cached bytes are not the artifact -
+                        //see DailyDownloadCache.runWithFreshDownloadOnFailure for the poisoned-entry case
+                        dailyDownloadCache.runWithFreshDownloadOnFailure(getDownloadFileName(), this::indexDownload);
                     }
                 } catch (final Throwable t) {
                     deleteDownloadedFile();
@@ -82,6 +56,41 @@ public abstract class ADelegateDailyDownloadRangeTableRequest<K, V>
                 }
             }
         }
+    }
+
+    /**
+     * One full pass of the downloaded content into the range table, kept as it was inline before the retry was added.
+     */
+    private void indexDownload() throws Exception {
+        beforeUpdate();
+        final ICloseableIterator<V> reader = getIterator();
+        final Instant start = new Instant();
+        log.info("Starting indexing [%s] ...", getDownloadFileName());
+        final LoopInterruptedCheck loopCheck = new LoopInterruptedCheck(Duration.ONE_SECOND);
+        try (Batch<K, V> batch = table.newBatch()) {
+            int count = 0;
+            try {
+                while (true) {
+                    final V value = reader.next();
+                    final K key = extractKey(value);
+                    batch.put(key, value);
+                    count++;
+                    if (count >= ADelegateRangeTable.DEFAULT_BATCH_FLUSH_INTERVAL) {
+                        batch.flush();
+                        if (loopCheck.check()) {
+                            printProgress("Indexing [" + getDownloadFileName() + "]", start, count);
+                        }
+                    }
+                }
+            } catch (final NoSuchElementException e) {
+                //end reached
+            }
+            if (count > 0) {
+                batch.flush();
+            }
+        }
+        afterUpdate();
+        log.info("Finished indexing [%s] after: %s", getDownloadFileName(), start);
     }
 
     protected void deleteDownloadedFile() {
