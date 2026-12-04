@@ -22,6 +22,7 @@ import de.invesdwin.context.integration.concurrent.nonblocking.INonBlockingRunna
 
 import de.invesdwin.context.integration.retry.NonBlockingRetryLaterRuntimeException;
 import de.invesdwin.context.integration.retry.RetryScopes;
+import de.invesdwin.context.integration.retry.RetryLaterPendingRuntimeException;
 import de.invesdwin.context.integration.retry.fast.FastNonBlockingRetryLaterRuntimeException;
 import de.invesdwin.context.integration.retry.task.ARetryCallable;
 import de.invesdwin.context.integration.retry.task.BackOffPolicies;
@@ -228,11 +229,7 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
             try {
                 if (!updateLock.tryLock(TimeSeriesProperties.ACQUIRE_UPDATE_LOCK_TIMEOUT)) {
                     //do NOT let the caller proceed believing the update happened when another context holds the update lock past the timeout: that reads interior holes the pending update fills later, making results depend on thread scheduling - surface it as a retry instead (same policy as the table write-lock case below)
-                    throw new FastNonBlockingRetryLaterRuntimeException(
-                            ALazyDataUpdater.class.getSimpleName() + ".maybeUpdate: update of "
-                                    + getElementsName() + " [" + getKeyStr()
-                                    + "] blocked because the update lock is held by another context past the"
-                                    + " acquire timeout - retrying instead of reading an incomplete table");
+                    throw newUpdateLockHeldByOtherContextRefusal();
                 }
             } catch (final InterruptedException e) {
                 throw new RuntimeException(e);
@@ -442,7 +439,8 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
         return TimeSeriesProperties.UPDATE_ATTEMPT_ACQUIRE_WRITE_LOCK_TIMEOUT;
     }
 
-    private NonBlockingRetryLaterRuntimeException newUpdateSkippedForActiveIterators() {
+    //package-visible (not private) so a cell can pin that this verdict deliberately stays unproven-pending
+    NonBlockingRetryLaterRuntimeException newUpdateSkippedForActiveIterators() {
         final IReentrantReadWriteLock tableLock = getTable().getTableLock(getKey());
         //the verdict used to assert "of another run" without ever looking at who holds the read side - the holders are
         //now reported, because who holds it decides whether this is a foreign backtest iterator (legitimate yield) or
@@ -474,12 +472,7 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
                             IntegrationProperties.NON_BLOCKING_ASYNC_WAIT_TIMEOUT);
                     updateFuture = null;
                 } catch (final TimeoutException e) {
-                    throw new FastNonBlockingRetryLaterRuntimeException(
-                            ALazyDataUpdater.class.getSimpleName()
-                                    + ".maybeUpdate: async update " + reason
-                                    + " while operating in non-blocking mode for " + getElementsName() + ": "
-                                    + key,
-                            e);
+                    throw newJoinWaitTimeoutRefusal(reason, key, e);
                 }
             } else {
                 //unbounded join by design: cycle edges are refused up front and the task itself aborts retryably on cyclic pin waits (see ATimeSeriesUpdater.trackRemoteUpdate), so a legitimate long-running update is waited out patiently
@@ -583,6 +576,38 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
      */
     static void acquireUpdateLockForJoin(final ILock updateLock) {
         updateLock.lock();
+    }
+
+    /**
+     * The demand-arm refusal for "another context holds this key's update lock past the acquire timeout".
+     * Extracted (like acquireUpdateLockForJoin above) so the branch can be pinned by a cell without racing a real
+     * second holder against the shipped acquire ceiling.
+     *
+     * Tagged pending because the refusal itself is the evidence: the holder is running this update, so work is in
+     * flight by construction. Untagged, the named retry budgets count it as an unproven attempt, and a count is only a
+     * time budget while the scheduler is kind - measured 2026-12-04 on a 24-core box oversubscribed by 24 CPU burners,
+     * where the per-attempt join wait stayed at its 100 ms while the spacing between attempts grew to ~70 s, so a
+     * 40-attempt belt expired after 48 minutes and aborted a run whose store was healthy.
+     */
+    FastNonBlockingRetryLaterRuntimeException newUpdateLockHeldByOtherContextRefusal() {
+        return new FastNonBlockingRetryLaterRuntimeException(
+                RetryLaterPendingRuntimeException.PENDING_PREFIX + ALazyDataUpdater.class.getSimpleName()
+                        + ".maybeUpdate: update of " + getElementsName() + " [" + getKeyStr()
+                        + "] blocked because the update lock is held by another context past the"
+                        + " acquire timeout - retrying instead of reading an incomplete table");
+    }
+
+    /**
+     * The refusal for running out of the non-blocking join budget on an update future that exists. Pending by
+     * construction: the future is in flight, which proves the producer is alive rather than the demand unsatisfiable.
+     */
+    FastNonBlockingRetryLaterRuntimeException newJoinWaitTimeoutRefusal(final String reason, final K key,
+            final TimeoutException cause) {
+        return new FastNonBlockingRetryLaterRuntimeException(
+                RetryLaterPendingRuntimeException.PENDING_PREFIX + ALazyDataUpdater.class.getSimpleName()
+                        + ".maybeUpdate: async update " + reason + " while operating in non-blocking mode for "
+                        + getElementsName() + ": " + key,
+                cause);
     }
 
     protected boolean shouldSkipUpdateOnCurrentThreadIfAlreadyRunning() {
