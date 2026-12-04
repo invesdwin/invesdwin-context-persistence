@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.annotation.concurrent.NotThreadSafe;
@@ -14,6 +15,7 @@ import org.springframework.retry.backoff.BackOffPolicy;
 
 import de.invesdwin.context.ContextProperties;
 import de.invesdwin.context.integration.retry.NonBlockingRetryLaterRuntimeException;
+import de.invesdwin.context.integration.retry.RetryLaterPendingRuntimeException;
 import de.invesdwin.context.integration.retry.RetryLaterRuntimeException;
 import de.invesdwin.context.integration.retry.task.BackOffPolicies;
 import de.invesdwin.context.persistence.timeseriesdb.ATimeSeriesDB;
@@ -181,6 +183,41 @@ public class LazyDataUpdaterBackOffYieldTest extends ATest {
                 "skipped because the table write lock is held by active iterators");
         Assertions.checkEquals(0, attempts.get(),
                 "the refusal must be immediate - no attempt ran and no back-off loop started");
+    }
+
+    @Test
+    public void testTheTwoInFlightRefusalsAreRecognisedAsPending() {
+        // The pending law: an attempt whose cause proves work in flight does not consume a named budget. The two
+        // refusals below are that case by construction - one reports that another context holds this key's update
+        // lock, the other that the join budget ran out on an update future that exists. Untagged, a count-bound
+        // demand path exhausts on them when the scheduler starves the producer: measured 2026-12-04, a 40-attempt
+        // belt expired 48 minutes into a pass on a healthy store because the per-attempt wait stayed 100 ms while
+        // the spacing between attempts grew to ~70 s.
+        final ATimeSeriesDB<String, FDate> table = newTable("pendingTag");
+        final TestUpdater updater = new TestUpdater(table, newValues(4), 0, false, null,
+                new AtomicInteger(), new CountDownLatch(1));
+        Assertions.checkTrue(RetryLaterPendingRuntimeException.isPending(updater.newUpdateLockHeldByOtherContextRefusal()),
+                "the lock-held-by-another-context refusal must read as pending: "
+                        + updater.newUpdateLockHeldByOtherContextRefusal().getMessage());
+        Assertions.checkTrue(
+                RetryLaterPendingRuntimeException.isPending(
+                        updater.newJoinWaitTimeoutRefusal("pending", "join", new TimeoutException())),
+                "the join-budget refusal must read as pending: "
+                        + updater.newJoinWaitTimeoutRefusal("pending", "join", new TimeoutException()).getMessage());
+    }
+
+    @Test
+    public void testTheIteratorYieldRefusalIsDeliberatelyNotPending() {
+        // Scope of the tagging: an update skipped because the table write side is held by active iterators is a
+        // wait-on-consumers verdict, not proof that production is in flight. Keeping it unproven is what preserves
+        // the budgets that catch the blocker-5 convoy, so this cell pins the negative as much as the last one pins
+        // the positive.
+        final ATimeSeriesDB<String, FDate> table = newTable("pendingScope");
+        final TestUpdater updater = new TestUpdater(table, newValues(4), 0, false, null,
+                new AtomicInteger(), new CountDownLatch(1));
+        Assertions.checkFalse(RetryLaterPendingRuntimeException.isPending(updater.newUpdateSkippedForActiveIterators()),
+                "the iterator-yield verdict must stay a non-proven attempt: "
+                        + updater.newUpdateSkippedForActiveIterators().getMessage());
     }
 
     /**
