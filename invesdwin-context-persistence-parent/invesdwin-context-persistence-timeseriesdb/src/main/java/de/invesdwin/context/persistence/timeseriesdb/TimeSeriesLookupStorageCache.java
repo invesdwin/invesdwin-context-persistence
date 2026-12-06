@@ -1318,6 +1318,22 @@ public class TimeSeriesLookupStorageCache<K, V> {
      * its own and leaves the replaced file of the previously published generation untouched.
      */
     public synchronized TimeSeriesUpdateTransaction<V> newUpdateTransaction(final boolean shouldRedoLastFile) {
+        return newUpdateTransaction(shouldRedoLastFile, true);
+    }
+
+    /**
+     * @param redoDropsLastValue whether the redo of an {@code '_incomplete_'} shard may drop that shard's last record.
+     *        True is the long-standing behaviour and is right for a period-valued store, where the last record can be a
+     *        bar whose window has not closed and the source is asked to answer that position again. For a point-valued
+     *        store - ticks, trades - no record can be half written, and the drop is then pure loss: measured 2026-12-06
+     *        a supply that answers the window with nothing costs one published record per redo pass, the published
+     *        frontier moves backward, and the key still reports itself consistent
+     *        (TimeSeriesSilentSupplyRedoLosesOneValuePerPassTest). A caller that passes false re-stages every record of
+     *        the shard and asks the source strictly above the last one, so a silent supply can no longer shrink the
+     *        chain and no coverage gap is reported.
+     */
+    public synchronized TimeSeriesUpdateTransaction<V> newUpdateTransaction(final boolean shouldRedoLastFile,
+            final boolean redoDropsLastValue) {
         maybeUpdateIndex();
         final MemoryFileSummary latestSummary = getLastRangeKey();
         final String epochLocalDataId = MemoryFiles.newEpochLocalDataId();
@@ -1336,15 +1352,22 @@ public class TimeSeriesLookupStorageCache<K, V> {
                     Lists.toListWithoutHasNext(lastColl, lastValues);
                 }
                 if (!lastValues.isEmpty()) {
-                    //remove last value because it might be an incomplete bar
-                    final V lastValue = lastValues.remove(lastValues.size() - 1);
+                    final V lastValue;
+                    if (redoDropsLastValue) {
+                        //remove last value because it might be an incomplete bar
+                        lastValue = lastValues.remove(lastValues.size() - 1);
+                    } else {
+                        //a point-valued store: the record cannot be half written, so keep it and re-ask above it
+                        lastValue = lastValues.get(lastValues.size() - 1);
+                    }
                     precedingMemoryOffset = latestSummary.getPrecedingMemoryOffset();
                     memoryOffset = latestSummary.getMemoryOffset();
                     precedingValueCount = latestSummary.getPrecedingValueCount();
                     updateFrom = extractEndTime(lastValue);
                     //the removed last value comes back from the source, everything before it is re-written from
-                    //lastValues, so nothing is excluded by its end time
-                    resumeAfterEndTime = null;
+                    //lastValues, so nothing is excluded by its end time. When it was NOT removed the opposite holds:
+                    //the source re-offering that same position is a duplicate, and it must not be written twice
+                    resumeAfterEndTime = redoDropsLastValue ? null : updateFrom;
                     latestRangeKey = latestSummary.getFirstValueEndTime();
                 } else {
                     precedingMemoryOffset = latestSummary.getPrecedingMemoryOffset();
