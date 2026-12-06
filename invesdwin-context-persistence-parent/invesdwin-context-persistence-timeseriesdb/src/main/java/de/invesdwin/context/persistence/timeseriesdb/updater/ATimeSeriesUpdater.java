@@ -392,7 +392,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
 
     private void doUpdate(final TimeSeriesWriteLockYield writeLockYield) throws IncompleteUpdateRetryableException {
         try (TimeSeriesUpdateTransaction<V> updateTransaction = lookupTable
-                .newUpdateTransaction(shouldRedoLastFile())) {
+                .newUpdateTransaction(shouldRedoLastFile(), redoDropsLastValue())) {
             //this attempt holds the key's table write lock, so its boundary commits publish and then yield it
             updateTransaction.setWriteLockYield(writeLockYield);
             //consumers mirroring this store's frontier (if any) hear about every published boundary
@@ -684,6 +684,17 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
 
     protected boolean shouldRedoLastFile() {
         //redo last file so that we can update an incomplete last bar
+        return true;
+    }
+
+    /**
+     * Whether a redo of the {@code '_incomplete_'} tail shard may drop that shard's last record (see
+     * {@code TimeSeriesLookupStorageCache.newUpdateTransaction}). True is the existing behaviour and belongs to
+     * period-valued stores, where the last record can be a bar whose window has not closed. A point-valued store -
+     * ticks, trades - has no half-written records, and for it the drop is silent content loss whenever the supply
+     * cannot re-answer the position, so those callers override this to false.
+     */
+    protected boolean redoDropsLastValue() {
         return true;
     }
 
