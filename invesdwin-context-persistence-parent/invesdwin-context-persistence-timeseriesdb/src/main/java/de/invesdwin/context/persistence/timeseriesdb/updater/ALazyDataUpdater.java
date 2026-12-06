@@ -622,6 +622,18 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
         return !FDates.isSameJulianDay(lastUpdateCheck, curTime) || lastResetIndex != getTable().getLastResetIndex();
     }
 
+    /**
+     * Whether the redo of the {@code '_incomplete_'} tail shard may drop that shard's last record; the inner updater
+     * asks this before it decides, so a lazy-data caller gets the same control as an {@code ATimeSeriesUpdater}
+     * subclass. Default true is the long-standing behaviour and belongs to period-valued stores, where the last record
+     * can be a bar whose window has not closed. A point-valued store - ticks, trades - has no half-written records,
+     * and for it the drop is silent content loss whenever the supply cannot re-answer the position (one record per
+     * redo pass), so those callers override this to false.
+     */
+    protected boolean redoDropsLastValue() {
+        return true;
+    }
+
     protected final TimeSeriesUpdaterResult doUpdate(final FDate estimatedTo)
             throws IncompleteUpdateRetryableException {
         if (estimatedTo == null) {
@@ -650,6 +662,11 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
                 @Override
                 protected String getElementsName() {
                     return ALazyDataUpdater.this.getElementsName();
+                }
+
+                @Override
+                protected boolean redoDropsLastValue() {
+                    return ALazyDataUpdater.this.redoDropsLastValue();
                 }
 
                 @Override
