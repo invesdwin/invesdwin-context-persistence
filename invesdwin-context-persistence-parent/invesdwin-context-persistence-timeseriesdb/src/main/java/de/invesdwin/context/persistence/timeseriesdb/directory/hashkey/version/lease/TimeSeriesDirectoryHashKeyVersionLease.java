@@ -129,76 +129,106 @@ public final class TimeSeriesDirectoryHashKeyVersionLease implements ISafeClosea
                         .filter(p -> !sharedPath.relativize(p).startsWith(TimeSeriesDirectory.HEARTBEATS_FOLDER_NAME))
                         .filter(p -> Strings.isInteger(p.getFileName().toString()))
                         .collect(Collectors.groupingBy(Path::getParent))
-                        .forEach((parentDir, versionDirs) -> {
-
-                            // Reconstruct the normalized hashKey path to perfectly match the lease registry
-                            final String hashKey = sharedPath.relativize(parentDir).toString().replace('\\', '/');
-
-                            int maxVersion = -1;
-                            int stableMaxVersion = -1;
-
-                            for (int i = 0; i < versionDirs.size(); i++) {
-                                final Path vDir = versionDirs.get(i);
-                                try {
-                                    final int v = Integer.parseInt(vDir.getFileName().toString());
-                                    if (v > maxVersion) {
-                                        maxVersion = v;
-                                    }
-
-                                    final long ageInMillis = FDateMillis.nowMillis() - vDir.toFile().lastModified();
-                                    if (TimeSeriesProperties.RETAIN_OBSOLETE_VERSIONS_THRESHOLD
-                                            .isLessThanMillis(ageInMillis) && v > stableMaxVersion) {
-                                        stableMaxVersion = v;
-                                    }
-                                } catch (final NumberFormatException e) {
-                                    // Ignore non-numeric structures
-                                }
-                            }
-
-                            for (int i = 0; i < versionDirs.size(); i++) {
-                                final Path versionDir = versionDirs.get(i);
-                                final String versionStr = versionDir.getFileName().toString();
-
-                                try {
-                                    final int v = Integer.parseInt(versionStr);
-
-                                    if (v == maxVersion) {
-                                        continue; // Always preserve absolute latest version
-                                    }
-                                    if (stableMaxVersion != -1 && v >= stableMaxVersion) {
-                                        continue; // Preserve the stable max version and any intermediate newer versions
-                                    }
-                                } catch (final NumberFormatException e) {
-                                    // Fall through to lease check if parsing fails
-                                }
-
-                                final String registryKey = hashKey + "/" + versionStr;
-
-                                if (!activeLeases.contains(registryKey)) {
-                                    final long ageInMillis = FDateMillis.nowMillis()
-                                            - versionDir.toFile().lastModified();
-
-                                    // Only delete if the directory is older than 1 hour
-                                    if (TimeSeriesProperties.RETAIN_OBSOLETE_VERSIONS_THRESHOLD
-                                            .isLessThanMillis(ageInMillis)) {
-                                        Files.deleteNative(versionDir.toFile());
-
-                                        final File perNodeVersionDir = new File(new File(directoryPerNode, hashKey),
-                                                versionStr);
-                                        if (perNodeVersionDir.exists()
-                                                && !Objects.equals(versionDir.toFile(), perNodeVersionDir)) {
-                                            Files.deleteNative(perNodeVersionDir);
-                                        }
-                                    }
-                                }
-                            }
-                        });
+                        .forEach((parentDir, versionDirs) -> sweepVersionGroup(sharedPath, parentDir, versionDirs,
+                                activeLeases));
             } catch (final Throwable t) {
                 // Ignore concurrently deleted files or directories during tree traversal
                 if (!Throwables.isCausedByType(t, NoSuchFileException.class)) {
                     throw Throwables.propagate(t);
                 }
             }
+        }
+    }
+
+    /**
+     * One hashKey's version set, pruned: the newest version is always kept, the newest version older than
+     * RETAIN_OBSOLETE_VERSIONS_THRESHOLD is kept as a crash fallback together with everything above it, and what sits
+     * below that goes once no live lease names it.
+     * <p>
+     * Extracted from the walk rather than left inline: with the root-group guard in place the single method reached an
+     * NPath complexity of 2,229 against the ceiling of 2,000, and that complexity is the two retention decisions times
+     * the two loops, not the guard.
+     */
+    private void sweepVersionGroup(final Path sharedPath, final Path parentDir, final List<Path> versionDirs,
+            final Set<String> activeLeases) {
+        // Reconstruct the normalized hashKey path to perfectly match the lease registry
+        final String hashKey = sharedPath.relativize(parentDir).toString().replace('\\', '/');
+        if (isStoreRootKeyGroup(hashKey)) {
+            return;
+        }
+
+        int maxVersion = -1;
+        int stableMaxVersion = -1;
+        for (final Path vDir : versionDirs) {
+            try {
+                final int v = Integer.parseInt(vDir.getFileName().toString());
+                if (v > maxVersion) {
+                    maxVersion = v;
+                }
+                final long ageInMillis = FDateMillis.nowMillis() - vDir.toFile().lastModified();
+                if (TimeSeriesProperties.RETAIN_OBSOLETE_VERSIONS_THRESHOLD.isLessThanMillis(ageInMillis)
+                        && v > stableMaxVersion) {
+                    stableMaxVersion = v;
+                }
+            } catch (final NumberFormatException e) {
+                // Ignore non-numeric structures
+            }
+        }
+
+        for (final Path versionDir : versionDirs) {
+            deleteObsoleteVersion(hashKey, versionDir, maxVersion, stableMaxVersion, activeLeases);
+        }
+    }
+
+    /**
+     * Whether this group of integer-named directories is the KEY set of the store root instead of a hashKey's version
+     * set. A version directory is always a child of a hashKey directory, and
+     * TimeSeriesDirectoryHashKey.getDirectoryHashKeyShared() is new File(directoryShared, hashKey), so a real key path
+     * is at least one element below the shared root — an integer-named directory sitting directly on that root is a key.
+     * <p>
+     * Not a hypothetical shape: on 2026-12-10 at 09:33 a live run of this sweep deleted 19 of the 20 keys of an
+     * InteractiveBrokers days store and 19 of the 20 of a minutes store — every conid-named directory except the
+     * numerically largest, which is exactly what the maxVersion rule preserves — with the payload, the index, the
+     * updater properties and the progress markers of those keys gone with them. The lease check could not have saved
+     * one: this sweep looks a root-level key up as "" + "/" + "673277340" = "/673277340", while
+     * TimeSeriesDirectoryHashKeyVersionLeaseRegistry.newRegistryKey() writes "673277340" + "/" + version, so the two
+     * namespaces never meet. A store whose keys are all integers is therefore swept as if it had a single key with as
+     * many versions as it has instruments.
+     */
+    private static boolean isStoreRootKeyGroup(final String hashKey) {
+        return hashKey.isEmpty();
+    }
+
+    private void deleteObsoleteVersion(final String hashKey, final Path versionDir, final int maxVersion,
+            final int stableMaxVersion, final Set<String> activeLeases) {
+        final String versionStr = versionDir.getFileName().toString();
+        try {
+            final int v = Integer.parseInt(versionStr);
+            if (v == maxVersion) {
+                return; // Always preserve absolute latest version
+            }
+            if (stableMaxVersion != -1 && v >= stableMaxVersion) {
+                return; // Preserve the stable max version and any intermediate newer versions
+            }
+        } catch (final NumberFormatException e) {
+            // Fall through to lease check if parsing fails
+        }
+
+        final String registryKey = hashKey + "/" + versionStr;
+        if (activeLeases.contains(registryKey)) {
+            return;
+        }
+
+        final long ageInMillis = FDateMillis.nowMillis() - versionDir.toFile().lastModified();
+        // Only delete if the directory is older than 1 hour
+        if (!TimeSeriesProperties.RETAIN_OBSOLETE_VERSIONS_THRESHOLD.isLessThanMillis(ageInMillis)) {
+            return;
+        }
+
+        Files.deleteNative(versionDir.toFile());
+        final File perNodeVersionDir = new File(new File(directoryPerNode, hashKey), versionStr);
+        if (perNodeVersionDir.exists() && !Objects.equals(versionDir.toFile(), perNodeVersionDir)) {
+            Files.deleteNative(perNodeVersionDir);
         }
     }
 
