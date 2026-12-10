@@ -292,7 +292,8 @@ public final class TimeSeriesEpochReclaim {
                         pending.getValueFixedLength(), pending.getCompressionFactory());
                 //First the generations, so that the payload names a pruned generation was the last record of are
                 //visible to the garbage sweep in this same pass instead of surviving until the next one.
-                pruneRedundantIndexGenerations(pending, progress, referencedNames, generationFiles.size());
+                referencedNames = pruneThenProtectRefused(pending, progress, referencedNames, dataDirectory,
+                        generationFiles.size());
             }
             for (final Map.Entry<String, List<File>> entry : filesByAttemptId.entrySet()) {
                 final String attemptId = entry.getKey();
@@ -329,6 +330,25 @@ public final class TimeSeriesEpochReclaim {
     }
 
     /**
+     * Prunes the generations the walk proved redundant, and if that prune was REFUSED, adds the names those
+     * generations still hold to the protection set. A generation that stays on disk while the payload it uniquely
+     * names is swept leaves a reader resolving bytes that are gone - the chain it assembled still names them. Measured
+     * on a live key of this store: 0_memory.index, below an attested CHAIN_BASE of 2 and still present, named a
+     * 102,763 byte '_incomplete_' shard whose payload had been reclaimed, and 426,484 + 102,763 is exactly the
+     * CHAIN_HIGH_WATER_BYTES that pass committed. Protecting them for one cycle costs a delay; the next sweep (writer
+     * gone) prunes the generation and reclaims its payload together.
+     */
+    private static ReferenceSet pruneThenProtectRefused(final PendingReclaim pending,
+            final TimeSeriesUpdaterProgress progress, final ReferenceSet referenceSet, final File dataDirectory,
+            final int generationCount) {
+        final int pruned = pruneRedundantIndexGenerations(pending, progress, referenceSet, generationCount);
+        if (pruned >= referenceSet.getPrunableGenerations().size()) {
+            return referenceSet;
+        }
+        return withGenerationsStillOnDisk(referenceSet, dataDirectory, pending);
+    }
+
+    /**
      * Deletes the index generations the walk proved redundant. Never on an unreliable walk, and never while an attempt
      * of this key is live: a generation that is unlinked while its writer holds it is not re-created, so the publish
      * that was being written into it vanishes (the writer keeps the unlinked inode). A refused unlink is treated as a
@@ -339,21 +359,21 @@ public final class TimeSeriesEpochReclaim {
      * the open handle keeps working. The protection is therefore the coverage rule and the in-flight guard above, not
      * any expectation of a sharing violation.
      */
-    private static void pruneRedundantIndexGenerations(final PendingReclaim pending,
+    private static int pruneRedundantIndexGenerations(final PendingReclaim pending,
             final TimeSeriesUpdaterProgress progress, final ReferenceSet referenceSet, final int generationCount) {
         final List<File> prunable = referenceSet.getPrunableGenerations();
         if (prunable.isEmpty()) {
-            return;
+            return 0;
         }
         if (!referenceSet.isReliable()) {
             LOG.warn("Not pruning index generations of key [%s]: %s", pending.getHashKey(),
                     referenceSet.getUnreliableReason());
-            return;
+            return 0;
         }
         if (isKeyAttemptLive(pending, progress)) {
             LOG.debug("Not pruning index generations of key [%s]: an update attempt of this key is live",
                     pending.getHashKey());
-            return;
+            return 0;
         }
         int deleted = 0;
         for (final File prunedGeneration : prunable) {
@@ -363,6 +383,7 @@ public final class TimeSeriesEpochReclaim {
         }
         LOG.info("Pruned %s redundant index generation(s) of key [%s], %s of %s kept", deleted, pending.getHashKey(),
                 generationCount - deleted, generationCount);
+        return deleted;
     }
 
     /**
@@ -497,12 +518,18 @@ public final class TimeSeriesEpochReclaim {
             }
             final Set<String> ownNames = ILockCollectionFactory.getInstance(false).newLinkedSet();
             addSummaryNames(ownNames, summaries);
-            //Only a name that still exists on disk can make a generation irreplaceable, and an '_incomplete_' name
-            //counts only while the current view still carries it. An in-flight chunk is written under its
-            //'_incomplete_' name (MemoryFiles.newIncompleteMemoryFile) and moves to its final name when the chunk
-            //closes, so an '_incomplete_' name held only by OLDER chains is the residue of a dead pass. Measured on a
-            //five-generation append store: every generation's unique name is exactly its own pass's '_incomplete_'
-            //file, and all of those files are still on disk - without this filter nothing is ever prunable.
+            //Only a name that still exists on disk can make a generation irreplaceable. The '_incomplete_' discount
+            //below is a prunability rule for the CUMULATIVE walk, and its original wording ("the in-flight chunk moves
+            //to its final name when the chunk closes", until this commit) is simply false: a pass ends its last short
+            //batch in a standalone '_incomplete_' file and publishes THAT name permanently — no code in this module
+            //renames it. Measured on this box 2026-12-10: in 173 of 173 version directories the live chain's payload
+            //is an '_incomplete_' file, and 215 of 222 attempt ids own exactly one (ATimeSeriesUpdater
+            //.shouldRedoLastFile() defaults to true, with no production override). The discount is still what makes a
+            //cumulative store prunable at all (without it every generation's unique name is its own pass's tail shard,
+            //the five-generation measurement that recorded it), but on a DELTA store it would strip the only record a
+            //kept older generation has of its own payload — which is the shape that let a reader resolve a deleted
+            //shard. The delta walk (collectChainReferenceSet) does not apply it; withGenerationsStillOnDisk() is what
+            //keeps a generation the prune refused protected here.
             ownNames.retainAll(existingNames);
             ownNames.removeIf(name -> MemoryFiles.isIncompleteMemoryFile(name)
                     && !newestGenerationNames.contains(name));
@@ -592,6 +619,49 @@ public final class TimeSeriesEpochReclaim {
                     "no generation names any of the published data files present", true, List.of());
         }
         return ReferenceSet.reliable(referencedNames, getSupersededGenerations(ordered, baseIndex));
+    }
+
+    /**
+     * Adds the names held by index generations that are still on disk below the attested chain base - the ones the
+     * live-chain walk deliberately does not cover. Only called when the prune was REFUSED: the generations it intended
+     * to remove are still resolvable by a reader that latched them, so the payload they uniquely name has to survive
+     * this pass, and the next sweep (writer gone) prunes the generation and reclaims its payload together. An
+     * unreadable member below the base is tolerated rather than fatal, the same tier the delta walk already tolerates
+     * in collectChainReferenceSet - blocking on it would stall the reclaim of genuinely un-named garbage forever.
+     */
+    private static ReferenceSet withGenerationsStillOnDisk(final ReferenceSet referenceSet, final File dataDirectory,
+            final PendingReclaim pending) {
+        if (!referenceSet.isReliable()) {
+            return referenceSet;
+        }
+        final int chainBase = readAttestedChainBase(dataDirectory);
+        if (chainBase < 0) {
+            //No attested base means the cumulative walk ran, and that walk already parsed every generation present.
+            return referenceSet;
+        }
+        final File[] directoryFiles = dataDirectory.listFiles();
+        if (directoryFiles == null) {
+            //The directory is gone - nothing left to protect and nothing the caller could delete.
+            return referenceSet;
+        }
+        final Set<String> names = referenceSet.getNames();
+        for (final File directoryFile : directoryFiles) {
+            if (!AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(directoryFile.getName())) {
+                continue;
+            }
+            if (AMemoryFileSummarySerializingCollection.indexNumberOf(directoryFile.getName()) >= chainBase) {
+                continue;
+            }
+            final List<MemoryFileSummary> summaries = readIndexGenerationSummaries(pending.getValueFixedLength(),
+                    pending.getCompressionFactory(), directoryFile);
+            if (summaries == null) {
+                LOG.debug("Not protecting the names of unreadable superseded generation [%s] of key [%s]",
+                        directoryFile.getName(), pending.getHashKey());
+                continue;
+            }
+            addSummaryNames(names, summaries);
+        }
+        return referenceSet;
     }
 
     /**

@@ -1,3 +1,4 @@
+
 package de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.version.lease;
 
 import de.invesdwin.context.log.Log;
@@ -37,6 +38,19 @@ import de.invesdwin.util.time.duration.Duration;
 
 @ThreadSafe
 public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
+
+    /**
+     * Exactly the name the writer gives our own heartbeat file — see SharedDirectoryLeaseContext. It has to be compared
+     * with the same expression, not with normalizeFileName(HEARTBEAT_OWNER): setExtensionNormalizeFileName truncates the
+     * base to 32 characters, so on a box whose owner is longer than that the old prefix test could never match and the
+     * self-exemption was dead — a JVM read its own live lease as a foreign process's and refused to release the version
+     * it itself held. Measured on 2026-12-10: an owner of the shape "<pid>@<host>_<uuid>" is 72 characters here,
+     * normalizeFileName keeps all 72, while the file written on disk is 42 characters — the base truncated to 32. testOurOwnLeaseIsNotForeign has
+     * been red on main at every commit that contains it (b808a82f, 219c7354, 1c533956) for this reason.
+     */
+    private static final String OWN_HEARTBEAT_FILE_NAME = Files.setExtensionNormalizeFileName(
+            HeartbeatFileChannelLockRegistry.HEARTBEAT_OWNER, HeartbeatFileChannelLockRegistry.HEARTBEAT_EXTENSION);
+
 
     private static final Log LOG = new Log(TimeSeriesDirectoryHashKeyVersionLeaseRegistry.class);
 
@@ -196,8 +210,7 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(heartbeatsDirectory.toPath(),
                 TimeSeriesDirectoryHashKeyVersionLeaseRegistry::isPublishedHeartbeat)) {
             for (final Path heartbeatFile : stream) {
-                if (heartbeatFile.getFileName().toString()
-                        .startsWith(Files.normalizeFileName(HeartbeatFileChannelLockRegistry.HEARTBEAT_OWNER))) {
+                if (OWN_HEARTBEAT_FILE_NAME.equals(heartbeatFile.getFileName().toString())) {
                     //our own leases are not foreign; a reset releases them
                     continue;
                 }
