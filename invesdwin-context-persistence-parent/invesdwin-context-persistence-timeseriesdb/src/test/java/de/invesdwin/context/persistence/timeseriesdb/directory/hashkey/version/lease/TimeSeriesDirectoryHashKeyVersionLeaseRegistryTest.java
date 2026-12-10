@@ -219,6 +219,73 @@ public class TimeSeriesDirectoryHashKeyVersionLeaseRegistryTest extends ATest {
         Assertions.assertThat(newestVersion.exists()).as("the current version is never swept").isTrue();
     }
 
+    /**
+     * The sweep groups every integer-named directory under the store by its parent, so a KEY directory whose name is an
+     * integer — a conid, which is what the InteractiveBrokers stores key on — is grouped as the version set of the
+     * empty hashKey. Everything in that group except the numerically largest is then a deletion candidate, and the
+     * deletion is the whole key: payload, index, updater properties, progress markers. The active-lease check cannot
+     * save it either, because the sweep asks for "/673277340" while the lease line reads "673277340/0".
+     * <p>
+     * This is not a hypothetical: a live run on 2026-12-10 at 09:33 deleted 19 of the 20 keys of the IB days store and
+     * 19 of the 20 keys of the IB minutes store, the only survivor being conid 927036918 — the numerically largest,
+     * exactly what {@code v == maxVersion} preserves. The re-created key directories all carry a timestamp seconds
+     * after the sweep's own day marker.
+     * <p>
+     * Both directions are asserted, because a sweep that simply stopped deleting would pass the guard half while
+     * destroying the feature: the key directories survive, and an obsolete version inside a real key is still reclaimed.
+     */
+    @Test
+    public void testTheVersionSweepNeverSweepsAKeyDirectoryThatLooksLikeAVersion() throws IOException {
+        final File store = store("integerKeys");
+        //hermetic: this store path lives under the shared TEMP_DIRECTORY and survives between runs, and a stale
+        //version or heartbeat in it changes what the sweep finds (seen as a one-off red on the run after another
+        //run of the same cell)
+        de.invesdwin.util.lang.Files.deleteQuietly(store);
+        final File sharedRoot = new File(store, "LEASETEST");
+        final File keyHeld = new File(sharedRoot, "673277340");
+        final File keySibling = new File(sharedRoot, "515416632");
+        final File keyLargest = new File(sharedRoot, "927036918");
+        // Three versions, so the retention rules have room to show: 0 is below the stable max and goes, 1 IS the
+        // newest aged version and is the crash fallback, 2 is the current one the lease is held on.
+        final File versionOldest = new File(keyHeld, "0");
+        final File versionStable = new File(keyHeld, "1");
+        final File versionCurrent = new File(keyHeld, "2");
+        Files.forceMkdir(versionOldest);
+        Files.forceMkdir(versionStable);
+        Files.forceMkdir(versionCurrent);
+        Files.forceMkdir(new File(keySibling, "0"));
+        Files.forceMkdir(new File(keyLargest, "0"));
+
+        final long aged = FDateMillis.nowMillis()
+                - TimeSeriesProperties.RETAIN_OBSOLETE_VERSIONS_THRESHOLD.millisValue() - 60000L;
+        // aged like the production keys were: last touched long before this sweep
+        Assertions.assertThat(versionOldest.setLastModified(aged)).isTrue();
+        Assertions.assertThat(versionStable.setLastModified(aged)).isTrue();
+        Assertions.assertThat(keyHeld.setLastModified(aged)).isTrue();
+        Assertions.assertThat(keySibling.setLastModified(aged)).isTrue();
+        Assertions.assertThat(keyLargest.setLastModified(aged)).isTrue();
+
+        final TimeSeriesDirectoryHashKey key = newHashKey(store, "673277340");
+        final TimeSeriesDirectoryHashKeyVersionLease lease = TimeSeriesDirectoryHashKeyVersionLeaseRegistry
+                .getOrCreate(key, 2);
+        try {
+            lease.cleanupObsoleteVersions();
+        } finally {
+            lease.close();
+        }
+
+        Assertions.assertThat(keyHeld.exists()).as("a conid-named key directory is not a version of the store root")
+                .isTrue();
+        Assertions.assertThat(keySibling.exists()).as("…and neither is a sibling key that is not the maximum").isTrue();
+        Assertions.assertThat(keyLargest.exists()).isTrue();
+        Assertions.assertThat(versionCurrent.exists()).as("the version the lease is held on stays").isTrue();
+        Assertions.assertThat(versionStable.exists())
+                .as("the newest aged version is the crash fallback the sweep exists to keep").isTrue();
+        Assertions.assertThat(versionOldest.exists())
+                .as("an obsolete version INSIDE a key must still be reclaimed — the guard may not neuter the sweep")
+                .isFalse();
+    }
+
     private String registryKey(final int version) {
         return HASH_KEY + "/" + version;
     }
@@ -338,7 +405,11 @@ public class TimeSeriesDirectoryHashKeyVersionLeaseRegistryTest extends ATest {
     }
 
     private TimeSeriesDirectoryHashKey newHashKey(final File store) {
+        return newHashKey(store, HASH_KEY);
+    }
+
+    private TimeSeriesDirectoryHashKey newHashKey(final File store, final String hashKey) {
         final TimeSeriesDirectory directory = new TimeSeriesDirectory(new TimeSeriesBaseDirectory(store), "LEASETEST");
-        return new TimeSeriesDirectoryHashKey(directory, HASH_KEY);
+        return new TimeSeriesDirectoryHashKey(directory, hashKey);
     }
 }
