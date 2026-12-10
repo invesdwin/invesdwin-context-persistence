@@ -602,7 +602,13 @@ public class TimeSeriesEpochReclaimTest extends ATest {
         Assertions.checkTrue(chainBase >= 2,
                 "the scenario needs a superseded range below the base, got base: " + chainBase);
         final FDate onlyValue = FDateBuilder.newDate(2020, 1, 2);
-        final File onlyDataFile = new File(dataDirectory, "memory_plantedonly0001.data");
+        //An EPOCH-LOCAL name, or the attempt sweep never considers this file at all: MemoryFiles.isEpochLocalDataFile
+        //requires a digit immediately after 'memory_', and the name planted here before 2026-12-10
+        //('memory_plantedonly0001.data') starts with 'p', so the existence assertion below was vacuous — the file
+        //stayed because no rule ever looked at it, not because the retention rules kept it.
+        final String plantedAttempt = attemptIdOf(FDateMillis.nowMillis(), "planted1");
+        final File onlyDataFile = new File(dataDirectory,
+                MemoryFiles.EPOCH_LOCAL_DATA_FILE_PREFIX + plantedAttempt + ".data");
         Files.writeStringToFile(onlyDataFile, "planted", Charsets.defaultCharset());
         int lowestNumber = Integer.MAX_VALUE;
         for (final File generation : findGenerations(dataDirectory)) {
@@ -629,6 +635,76 @@ public class TimeSeriesEpochReclaimTest extends ATest {
         Assertions.checkTrue(generationPresent(dataDirectory, chainBase), "the base stays");
         Assertions.checkTrue(generationPresent(dataDirectory, chainBase - 1), "and so does the crash fallback");
         Assertions.assertThat(readValues(table, KEY)).isEqualTo(newValues(1, 12));
+    }
+
+    /**
+     * The state a live key of this store was actually found in on 2026-12-10. The prune is refused while any attempt of
+     * the key holds a fresh heartbeat claim, so the superseded generation stays on disk — and the payload that
+     * generation is the last record of must not be swept in the same pass, because a reader that latched that
+     * generation assembles a chain naming bytes that are gone. The real case, read out of the key's own artifacts:
+     * 0_memory.index present below an attested CHAIN_BASE of 2, naming a 102,763-byte '_incomplete_' shard whose
+     * payload had been reclaimed, while 426,484 + 102,763 is exactly the CHAIN_HIGH_WATER_BYTES that pass logged as
+     * OUTCOME=COMMITTED.
+     */
+    @Test
+    public void testAGenerationThePruneRefusedKeepsThePayloadItUniquelyNames() throws Exception {
+        final ATimeSeriesDB<String, FDate> table = newTable("reclaimRefusedPrune");
+        final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
+        for (int i = 1; i <= 3; i++) {
+            newUpdater(table, KEY, WrapperCloseableIterable.maybeWrap(newValues(1, 4 * i)), false).update().close();
+        }
+        final File dataDirectory = lookup.getDirectoryHashKeyVersionMemory()
+                .getDirectoryHashKeyVersionDataShared();
+        final int chainBase = readChainBase(lookup);
+        Assertions.checkTrue(chainBase >= 2,
+                "the scenario needs a superseded range below the base, got base: " + chainBase);
+
+        //a dead attempt (its id predates the marker written below, so the payload sweep treats it as garbage) whose
+        //'.data' file is named ONLY by the superseded generation this cell plants
+        final String deadAttempt = attemptIdOf(FDateMillis.nowMillis() - TimeUnit.HOURS.toMillis(2), "refus001");
+        awaitNoQueuedEpochReclaim();
+        plantAttemptArtifacts(lookup, deadAttempt);
+        final File namedPayload = new File(dataDirectory,
+                MemoryFiles.EPOCH_LOCAL_DATA_FILE_PREFIX + deadAttempt + ".data");
+        final File unnamedSibling = new File(dataDirectory,
+                MemoryFiles.EPOCH_LOCAL_DATA_FILE_PREFIX + deadAttempt + ".data_incomplete_0_planted.data");
+        Assertions.checkTrue(namedPayload.exists() && unnamedSibling.exists(), "both planted files must exist");
+        int lowestNumber = Integer.MAX_VALUE;
+        for (final File generation : findGenerations(dataDirectory)) {
+            final int generationNumber = AMemoryFileSummarySerializingCollection.indexNumberOf(generation.getName());
+            if (generationNumber < lowestNumber) {
+                lowestNumber = generationNumber;
+            }
+        }
+        final File supersededGeneration = new File(dataDirectory,
+                AMemoryFileSummarySerializingCollection.newIndexGenerationFileName(lowestNumber - 1));
+        writeGeneration(supersededGeneration,
+                List.of(new MemoryFileSummary(FDateBuilder.newDate(2020, 1, 2), FDateSerde.GET,
+                        FDateBuilder.newDate(2020, 1, 2), FDateBuilder.newDate(2020, 1, 2), 0, 1,
+                        namedPayload.getAbsolutePath(), 0, 0, 7L)),
+                lookup);
+        //old enough to be prunable, so the sweep really does intend to prune it — and is then refused
+        ageGenerations(dataDirectory, TimeUnit.HOURS.toMillis(2));
+        //the key's marker describes an attempt that started an hour ago with a fresh claim: the generation prune is
+        //refused, while the planted attempt predates that start and stays a candidate for the payload sweep
+        final File progressFile = lookup.getUpdateProgressFile();
+        TimeSeriesUpdaterProgress.writeUpdateProgress(progressFile,
+                new FDate(FDateMillis.nowMillis() - TimeUnit.HOURS.toMillis(1)), 0, 0, null, null);
+        plantFreshLockClaim(progressFile);
+
+        TimeSeriesEpochReclaim.reclaimObsoleteEpochs(lookup);
+
+        Assertions.assertThat(supersededGeneration)
+                .as("an attempt of this key is live, so the generation unlink is refused and the index stays")
+                .exists();
+        Assertions.assertThat(namedPayload)
+                .as("a generation still on disk must keep the payload it is the last record of — otherwise the chain"
+                        + " a reader assembles names bytes this same pass removed")
+                .exists();
+        Assertions.assertThat(unnamedSibling)
+                .as("the sweep did run: protection here is by name, not a blanket skip of the attempt")
+                .doesNotExist();
+        Assertions.assertThat(readValues(table, KEY)).isEqualTo(new ArrayList<>(newValues(1, 12)));
     }
 
     /**
