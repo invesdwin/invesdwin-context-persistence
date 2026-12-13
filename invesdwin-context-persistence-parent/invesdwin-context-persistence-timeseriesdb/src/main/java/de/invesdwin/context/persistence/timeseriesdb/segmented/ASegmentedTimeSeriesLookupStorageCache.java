@@ -1752,8 +1752,12 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                  * thread was RUNNABLE here owning the store per-segment write lock 0x00000002177d1a00, while "main"
                  * sat in parking-to-wait-for on that same lock from getSegmentStatusWithReadLock(:742) via
                  * maybeInitSegmentSync(:479), itself already holding two other segment locks and
-                 * LiveCacheUpdateLockPolicy.runUpdateRound's cache lock; for a DAILY-or-larger bar config the derived
-                 * finder's cache interval is a year, so the loop can walk ~365 segments for one key.
+                 * LiveCacheUpdateLockPolicy.runUpdateRound's cache lock. The prefix walk is NOT a year of daily
+                 * segments for that family: PeriodicalSegmentFinder gives a yearly period a segment unit of YEARS on a
+                 * DECADES base (:213-216, and :278 for the plain-year case), so a DAILY-or-larger key walks whole years
+                 * (two in the store's configured horizon), while the families that actually produce hundreds of segment
+                 * loads are the sub-daily ones - measured in one cold arm's log: 1,323 lines naming
+                 * Time[ONE_MIN] and 652 Time[FIVE_MINS] against 1 Time[DAILY]. 
                  * A missing prefix segment therefore voids THIS build by returning the same -1L "no bounds" sentinel
                  * the method already uses (:1707/:1711). It is a sentinel, not a count: isLookupByIndexAvailable()'s
                  * probe checks the value before flipping the flag, and latestValueIndexLookup() refuses to add it.
