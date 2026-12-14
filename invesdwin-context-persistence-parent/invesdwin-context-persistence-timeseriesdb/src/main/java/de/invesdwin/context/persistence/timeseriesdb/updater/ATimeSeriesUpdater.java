@@ -153,8 +153,43 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
             segmentReadLock.unlock();
         }
         try {
+            //THE CLAIM FIRST, the table write lock second. This pass takes the key's table lock again from inside the
+            //claim - a nested segment init reads the table under its own attempt (ATimeSeriesDB.isEmptyOrInconsistent
+            //takes the read side, and every publish-then-yield re-acquires the write side) - so claiming the progress
+            //lock from UNDER the write lock records the opposite direction onto the same lock identifier. The cycle
+            //detector named that pair as `<key>/1/memory/update.progress.lock <-> ATimeSeriesDB_<key>_tableLock`
+            //measured 2026-12-14 02:03:29, thread ChartView_LOADI, ERROR processing #00000007.
+            //It is not only a graph edge: a thread that loses the claim used to park in trackRemoteUpdate WHILE
+            //holding the write lock, and the claim holder parks on that very write lock with a plain lock() - an
+            //unbounded mutual wait between two updaters of one key.
+            final File updateLockFile = new File(updateProgressFile.getAbsolutePath() + ".lock");
+            final String graphKey = WaitForGraph.newKey(table.getName(), newKeyStr());
+            final HeartbeatFileChannelLock updateLock = new HeartbeatFileChannelLock(updateLockFile) {
+                @Override
+                protected boolean isThreadLockEnabled() {
+                    return true;
+                }
+            };
+            if (!updateLock.tryLock()) {
+                //trackRemoteUpdate only reads the progress markers and waits for the foreign attempt: it never touches
+                //the table, so it now also no longer holds this key's write lock while it waits.
+                return trackRemoteUpdate(updateLock, graphKey);
+            }
+            //register the heartbeat pin in the wait-for graph at acquisition time (not at result construction): the chained-wait danger lives in the doUpdate() below, where nested source demands can otherwise close a cycle onto this very pin
+            WaitForGraph.pinAcquired(graphKey);
             final ILock segmentWriteLock = segmentTableLock.writeLock();
-            if (!segmentWriteLock.tryLock(TimeSeriesProperties.ACQUIRE_WRITE_LOCK_TIMEOUT)) {
+            final boolean segmentWriteLockAcquired;
+            try {
+                segmentWriteLockAcquired = segmentWriteLock.tryLock(TimeSeriesProperties.ACQUIRE_WRITE_LOCK_TIMEOUT);
+            } catch (final InterruptedException e) {
+                WaitForGraph.pinReleased(graphKey, Thread.currentThread());
+                updateLock.close();
+                throw e;
+            }
+            if (!segmentWriteLockAcquired) {
+                //nothing of the attempt has started yet, so this unwinds the claim only - no reclaim, exactly as before
+                WaitForGraph.pinReleased(graphKey, Thread.currentThread());
+                updateLock.close();
                 throw segmentWriteLock.getLockTrace()
                         .handleLockException(segmentWriteLock.getName(),
                                 new FastRetryLaterPendingRuntimeException(RetryLaterPendingRuntimeException.PENDING_PREFIX +
@@ -167,20 +202,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
             //the published boundary, and the lease keeps the end path releasing the lock exactly once
             final TimeSeriesWriteLockYield writeLockYield = new TimeSeriesWriteLockYield(segmentWriteLock,
                     TimeSeriesProperties.UPDATE_YIELD_ACQUIRE_WRITE_LOCK_TIMEOUT);
-            final File updateLockFile = new File(updateProgressFile.getAbsolutePath() + ".lock");
-            final String graphKey = WaitForGraph.newKey(table.getName(), newKeyStr());
-            final HeartbeatFileChannelLock updateLock = new HeartbeatFileChannelLock(updateLockFile) {
-                @Override
-                protected boolean isThreadLockEnabled() {
-                    return true;
-                }
-            };
             try {
-                if (!updateLock.tryLock()) {
-                    return trackRemoteUpdate(updateLock, graphKey);
-                }
-                //register the heartbeat pin in the wait-for graph at acquisition time (not at result construction): the chained-wait danger lives in the doUpdate() below, where nested source demands can otherwise close a cycle onto this very pin
-                WaitForGraph.pinAcquired(graphKey);
                 try {
                     Files.deleteQuietly(updateFinishedFile);
                     Files.deleteQuietly(updateProgressFile);
