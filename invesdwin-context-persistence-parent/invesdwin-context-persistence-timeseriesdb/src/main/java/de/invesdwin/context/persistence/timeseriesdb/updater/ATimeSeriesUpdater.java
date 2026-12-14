@@ -172,7 +172,14 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
             };
             if (!updateLock.tryLock()) {
                 //trackRemoteUpdate only reads the progress markers and waits for the foreign attempt: it never touches
-                //the table, so it now also no longer holds this key's write lock while it waits.
+                //the table, so on THIS route the wait no longer holds this key's write lock. Stated narrowly, because
+                //it is not the whole story: the demand layer can arrive here already holding it -
+                //ALazyDataUpdater.runUpdateAttemptUnderWriteLock takes getTable().getTableLock(key).writeLock() and
+                //calls innerMaybeUpdate(getKey()) under it, and ASegmentedTimeSeriesLookupStorageCache takes the same
+                //write lock across initSegmentWithStatusHandling. What this reorder removes is the attempt's OWN
+                //table -> claim edge, which is the one that paired against the publish-then-yield's claim -> table
+                //re-acquire in the detector's report (the new cell measures exactly that pair); whether an update
+                //demand may run under the key's write lock at all is a separate decision.
                 return trackRemoteUpdate(updateLock, graphKey);
             }
             //register the heartbeat pin in the wait-for graph at acquisition time (not at result construction): the chained-wait danger lives in the doUpdate() below, where nested source demands can otherwise close a cycle onto this very pin
@@ -180,16 +187,28 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
             final ILock segmentWriteLock = segmentTableLock.writeLock();
             final boolean segmentWriteLockAcquired;
             try {
+                //The previous attempt's markers go as soon as WE own the claim, not after the write-lock wait: a
+                //second updater that loses the claim reads 'update.finished' in its very first loop iteration, and
+                //with the delete still behind this wait it would adopt a stale boundary from an attempt that already
+                //closed while the current holder has mutated nothing yet.
+                Files.deleteQuietly(updateFinishedFile);
+                Files.deleteQuietly(updateProgressFile);
                 segmentWriteLockAcquired = segmentWriteLock.tryLock(TimeSeriesProperties.ACQUIRE_WRITE_LOCK_TIMEOUT);
             } catch (final InterruptedException e) {
-                WaitForGraph.pinReleased(graphKey, Thread.currentThread());
-                updateLock.close();
+                releaseClaim(graphKey, updateLock);
+                throw new RuntimeException(e);
+            } catch (final RuntimeException e) {
+                //The claim is now taken BEFORE the write lock, so this is the one acquisition that can fail while a
+                //live claim is held. It must unwind: an unclosed HeartbeatFileChannelLock keeps beating for
+                //HEARTBEAT_TIMEOUT with no attempt behind it, the registry holds only a weak reference, and the
+                //cycle detector's own THROW policy fires here (Guava runs aboutToAcquire before tryLock), so the
+                //very diagnostic run would leak the key for two minutes.
+                releaseClaim(graphKey, updateLock);
                 throw e;
             }
             if (!segmentWriteLockAcquired) {
                 //nothing of the attempt has started yet, so this unwinds the claim only - no reclaim, exactly as before
-                WaitForGraph.pinReleased(graphKey, Thread.currentThread());
-                updateLock.close();
+                releaseClaim(graphKey, updateLock);
                 throw segmentWriteLock.getLockTrace()
                         .handleLockException(segmentWriteLock.getName(),
                                 new FastRetryLaterPendingRuntimeException(RetryLaterPendingRuntimeException.PENDING_PREFIX +
@@ -204,8 +223,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                     TimeSeriesProperties.UPDATE_YIELD_ACQUIRE_WRITE_LOCK_TIMEOUT);
             try {
                 try {
-                    Files.deleteQuietly(updateFinishedFile);
-                    Files.deleteQuietly(updateProgressFile);
+                    //the markers were already cleared with the claim (see above)
                     //a reused updater instance must not leak the previous attempt's id into the reclaim hooks before
                     //doUpdate mints the new one
                     this.epochId = null;
@@ -224,8 +242,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                     return new TimeSeriesUpdaterResult(maxTime, updateLock, updateProgressFile, updateFinishedFile,
                             graphKey);
                 } catch (final Throwable t) {
-                    WaitForGraph.pinReleased(graphKey, Thread.currentThread());
-                    updateLock.close();
+                    releaseClaim(graphKey, updateLock);
                     //this attempt's transaction published everything it FINISHED when it closed, so the abort leaves
                     //exactly one kind of garbage: the data file that was still open when the source died, which no
                     //published generation names. Reclaim it best effort right away; the published-generation reference
@@ -256,13 +273,22 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                 //(clean attempt end), so release through the lease, never blindly
                 writeLockYield.releaseIfHeld();
             }
-        } catch (final InterruptedException e) {
-            throw new RuntimeException(e);
         } finally {
             for (int i = 0; i < readHoldCount; i++) {
                 segmentReadLock.lock();
             }
         }
+    }
+
+    /**
+     * Unwinds an attempt's claim and its wait-for-graph pin without running any reclaim: used by every path that
+     * fails BEFORE the pass has mutated anything. With the claim taken before the table write lock, a failure of
+     * that write-lock acquisition would otherwise leave a live, beating cross-process claim with no attempt behind
+     * it - the registry keeps only a weak reference, so recovery would rest on GC timing.
+     */
+    private static void releaseClaim(final String graphKey, final HeartbeatFileChannelLock updateLock) {
+        WaitForGraph.pinReleased(graphKey, Thread.currentThread());
+        updateLock.close();
     }
 
     private TimeSeriesUpdaterResult trackRemoteUpdate(final HeartbeatFileChannelLock updateLock,

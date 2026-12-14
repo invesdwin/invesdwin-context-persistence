@@ -10,11 +10,15 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import org.junit.jupiter.api.Test;
 
+import com.google.common.util.concurrent.CycleDetectingLockFactory.Policies;
+import com.google.common.util.concurrent.CycleDetectingLockFactory.PotentialDeadlockException;
+
 import de.invesdwin.context.ContextProperties;
 import de.invesdwin.context.persistence.timeseriesdb.ATimeSeriesDB;
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCache;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.ITimeSeriesBaseDirectory;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.TimeSeriesBaseDirectory;
+import de.invesdwin.context.persistence.timeseriesdb.storage.memory.MemoryFileSummary;
 import de.invesdwin.context.persistence.timeseriesdb.updater.progress.ITimeSeriesUpdateProgress;
 import de.invesdwin.context.test.ATest;
 import de.invesdwin.util.assertions.Assertions;
@@ -23,8 +27,10 @@ import de.invesdwin.util.collections.iterable.ICloseableIterator;
 import de.invesdwin.util.collections.iterable.WrapperCloseableIterable;
 import de.invesdwin.util.collections.list.Lists;
 import de.invesdwin.util.concurrent.graph.WaitForGraph;
-import de.invesdwin.util.concurrent.lock.readwrite.IReentrantReadWriteLock;
+import de.invesdwin.util.concurrent.lock.Locks;
 import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLock;
+import de.invesdwin.util.concurrent.lock.readwrite.IReentrantReadWriteLock;
+import de.invesdwin.util.error.Throwables;
 import de.invesdwin.util.lang.Files;
 import de.invesdwin.util.marshallers.serde.ISerde;
 import de.invesdwin.util.marshallers.serde.basic.FDateSerde;
@@ -155,6 +161,63 @@ public class TimeSeriesClaimOrderBeforeTableLockTest extends ATest {
         Assertions.checkTrue(demandFailure.getClass().getSimpleName().contains("RetryLater"),
                 "the lost-claim demand must end retryably, got: " + demandFailure);
         Assertions.assertThat(readValues(table, KEY)).as("the refused demand must not have mutated the store").isEmpty();
+    }
+
+    /**
+     * The pair the cycle detector reported, reproduced deterministically instead of in a 12-minute live arm: with the
+     * detector armed (Policies.THROW), an update attempt that crosses a publish-then-yield boundary commit records
+     * claim -> table-write from inside its own pass. Pre-fix the attempt had already recorded table-write -> claim at
+     * its start, so that second edge closed the cycle and the run threw; Guava books the edge from the set of locks
+     * the thread holds, and a read/write lock's two sides are one node, so no second thread and no contention is
+     * needed. Post-fix the only ordering ever recorded is claim -> table-write, which the factory has already
+     * accepted, so the same pass lands every value.
+     */
+    @Test
+    public void testDetectorArmedPassAcrossABoundaryCommitReportsNoPair() throws Exception {
+        //armed BEFORE the locks exist: Locks consults the factory at lock-creation time (Locks.java:60-69)
+        Locks.setCycleDetectingPolicy(Policies.THROW);
+        try {
+            final ATimeSeriesDB<String, FDate> table = newTable("claimOrderDetected");
+            final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
+            final int commitInterval = TimeSeriesUpdateTransaction.PUBLISH_SEGMENTS_PER_GENERATION;
+            final int boundaryValues = commitInterval * BATCH_FLUSH_INTERVAL;
+            //more than one boundary's worth: the attempt must reach a boundary commit, because that is where it
+            //re-asks the table write lock while holding the claim
+            final List<FDate> values = newValues(1, 2 * boundaryValues + BATCH_FLUSH_INTERVAL);
+
+            final ATimeSeriesUpdater<String, FDate> updater = newUpdater(table, KEY,
+                    WrapperCloseableIterable.maybeWrap(values), false);
+            Throwable failure = null;
+            try (TimeSeriesUpdaterResult result = updater.update()) {
+                Assertions.checkNotNull(result);
+            } catch (final Throwable t) {
+                failure = t;
+            }
+            //the pass must really have crossed a boundary, otherwise the absence of a report means nothing
+            Assertions.checkTrue(readPublishedSummaries(lookup).size() >= commitInterval,
+                    "the attempt never reached a boundary commit - the detector was never given the second edge:"
+                            + " published=" + readPublishedSummaries(lookup).size() + " want>=" + commitInterval);
+            if (failure != null) {
+                final Throwable cycle = Throwables.getCauseByType(failure, PotentialDeadlockException.class);
+                Assertions.checkNull(cycle,
+                        "the update attempt reports a claim/table lock cycle: " + failure.getMessage());
+                throw new AssertionError("the armed-detector pass failed without a cycle report: " + failure);
+            }
+            Assertions.checkEquals(values.size(), readValues(table, KEY).size(),
+                    "the attempt must land every value once the ordering is consistent");
+        } finally {
+            //the factory is JVM-static: leaving THROW armed would change every later cell in this fork
+            Locks.setCycleDetectingPolicy(Policies.DISABLED);
+        }
+    }
+
+    private static List<MemoryFileSummary> readPublishedSummaries(
+            final TimeSeriesLookupStorageCache<String, FDate> lookupTable) {
+        final List<MemoryFileSummary> summaries = new ArrayList<>();
+        try (ICloseableIterator<MemoryFileSummary> it = lookupTable.getMemoryFileLookupTable().range()) {
+            Lists.toListWithoutHasNext(it, summaries);
+        }
+        return summaries;
     }
 
     private static List<FDate> newValues(final int fromDay, final int toDay) {
