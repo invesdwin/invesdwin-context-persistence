@@ -2,6 +2,7 @@
 package de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.version.lease;
 
 import de.invesdwin.context.log.Log;
+import de.invesdwin.context.log.error.Err;
 import java.util.List;
 import java.nio.file.DirectoryStream;
 import java.io.File;
@@ -136,18 +137,67 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
                         TimeSeriesDirectoryHashKeyVersionLeaseRegistry.class.getSimpleName() + "-Cleanup", 1);
 
                 // Check cleanup status hourly so restarts can pick up pending cleanups promptly
-                cleanupExecutor.scheduleAtFixedRate(() -> {
-                    //A ConcurrentHashMap iteration is weakly consistent and needs no monitor - and taking one here
-                    //would put this thread on the wrong side of the compute calls the heartbeat path makes.
-                    final SharedDirectoryLeaseContext[] contexts = DIRECTORY_CONTEXTS.values()
-                            .toArray(new SharedDirectoryLeaseContext[0]);
-                    for (final SharedDirectoryLeaseContext context : contexts) {
-                        context.cleanupObsoleteVersions();
-                    }
-                }, VERSION_CLEANUP_CHECK_INTERVAL.millisValue(), VERSION_CLEANUP_CHECK_INTERVAL.millisValue(),
+                cleanupExecutor.scheduleAtFixedRate(
+                        TimeSeriesDirectoryHashKeyVersionLeaseRegistry::runVersionCleanupSweep,
+                        VERSION_CLEANUP_CHECK_INTERVAL.millisValue(), VERSION_CLEANUP_CHECK_INTERVAL.millisValue(),
                         TimeUnit.MILLISECONDS);
             }
         }
+    }
+
+    /**
+     * One pass of the version janitor over every live context. Extracted from the scheduled lambda because a
+     * {@code ScheduledExecutorService} silently suppresses a repeating task that throws, and nothing ever reads this
+     * future: one context whose sweep fails would stop the janitor for the rest of the JVM's life with no log line and
+     * no signal. Contained here, reported through {@link Err}, and the caller counts how many contexts did not sweep.
+     */
+    static int runVersionCleanupSweep() {
+        //A ConcurrentHashMap iteration is weakly consistent and needs no monitor - and taking one here would put this
+        //thread on the wrong side of the compute calls the heartbeat path makes.
+        final SharedDirectoryLeaseContext[] contexts = DIRECTORY_CONTEXTS.values()
+                .toArray(new SharedDirectoryLeaseContext[0]);
+        int notSwept = 0;
+        for (final SharedDirectoryLeaseContext context : contexts) {
+            notSwept += sweepOne(context);
+        }
+        return notSwept;
+    }
+
+    /**
+     * One context's pass, contained. Also the seam a cell uses: the global loop sweeps EVERY live context in this JVM,
+     * including other cells' stores, and a cell that calls it made this class's stale-lease cell fail in 2 of 2 runs
+     * (three runs before such a cell existed were green). The coupling is observed, not explained - the sibling's own
+     * sweep is the lease-level one and is not gated by the cleanup marker - but a test seam must not touch shared
+     * state it does not own, so cells use this form.
+     */
+    static int runVersionCleanupSweepOf(final File heartbeatsDirectory) {
+        return sweepOne(DIRECTORY_CONTEXTS.get(heartbeatsDirectory));
+    }
+
+    private static int sweepOne(final SharedDirectoryLeaseContext context) {
+        if (context == null) {
+            return 0;
+        }
+        try {
+            return context.cleanupObsoleteVersions() == VersionCleanupOutcome.SWEPT ? 0 : 1;
+        } catch (final RuntimeException e) {
+            //the loop must survive this: a dead janitor means obsolete generations accumulate forever
+            Err.process(new RuntimeException("Version-lease cleanup of [" + context.getHeartbeatsDirectory()
+                    + "] failed - the periodic sweep continues", e));
+            return 1;
+        }
+    }
+
+    /**
+     * Test seam: the janitor verdict for one heartbeats directory. Package-visible only - the context itself stays
+     * private, so a cell cannot accidentally drive another store's sweep.
+     */
+    static VersionCleanupOutcome cleanupObsoleteVersionsOf(final File heartbeatsDirectory) {
+        final SharedDirectoryLeaseContext context = DIRECTORY_CONTEXTS.get(heartbeatsDirectory);
+        if (context == null) {
+            return VersionCleanupOutcome.NO_ACTIVE_LEASE;
+        }
+        return context.cleanupObsoleteVersions();
     }
 
     private static void stopCleanupExecutorIfNeeded() {
@@ -318,6 +368,11 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
         stopCleanupExecutorIfNeeded();
     }
 
+    /** What one janitor pass achieved for one context - reported so a decline is not silently a success. */
+    enum VersionCleanupOutcome {
+        SWEPT, SKIPPED_INTERVAL, DECLINED_CLEANUP_LOCK, NO_ACTIVE_LEASE
+    }
+
     private static final class SharedDirectoryLeaseContext {
         private final File heartbeatsDirectory;
         private final File heartbeatFile;
@@ -427,13 +482,13 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
             }
         }
 
-        public void cleanupObsoleteVersions() {
+        public VersionCleanupOutcome cleanupObsoleteVersions() {
             final long now = FDateMillis.nowMillis();
             long last = resolveLastCleanupTime();
 
             // In-memory fast exit: skip disk check entirely if memory shows a recent cleanup
             if (VERSION_CLEANUP_INTERVAL.isGreaterThanMillis(now - last)) {
-                return;
+                return VersionCleanupOutcome.SKIPPED_INTERVAL;
             }
 
             if (Files.exists(versionCleanupMarkerPath)) {
@@ -443,7 +498,7 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
                     last = fileModified;
                 }
                 if (VERSION_CLEANUP_INTERVAL.isGreaterThanMillis(now - last)) {
-                    return;
+                    return VersionCleanupOutcome.SKIPPED_INTERVAL;
                 }
             }
 
@@ -472,14 +527,28 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
                                 Files.move(tempVersionCleanupMarkerPath, versionCleanupMarkerPath,
                                         StandardCopyOption.REPLACE_EXISTING);
                                 lastCleanupTime.set(lockNow.millisValue());
+                                return VersionCleanupOutcome.SWEPT;
                             }
+                            return VersionCleanupOutcome.SKIPPED_INTERVAL;
+                        } else {
+                            //This used to be a silent no-else: an hourly janitor that did nothing and logged nothing,
+                            //so "0 sweep lines in the run log" could not tell a rate gate from a lock refusal, in
+                            //production or in a suite cell. tryLock() answers false both for a foreign process and
+                            //for an overlapping ask from another thread of this JVM - the reason is in the message.
+                            LOG.debug("Version-lease cleanup of [%s] declined: the cleanup lock [%s] was refused: [%s]",
+                                    heartbeatsDirectory, versionCleanupLockFile,
+                                    lock.getLastTryLockFailureReason());
+                            return VersionCleanupOutcome.DECLINED_CLEANUP_LOCK;
                         }
                     } catch (final Exception e) {
                         throw new RuntimeException("Failed to execute obsolete version cleanup lock", e);
                     }
-                    break;
+                    //no break needed: the first live lease ends the pass (the cleanup lock and its marker are shared
+                    //by the whole directory, so one sweep per pass covers every lease of this context)
                 }
             }
+            //the snapshot held no live lease - nothing of this generation needs sweeping right now
+            return VersionCleanupOutcome.NO_ACTIVE_LEASE;
         }
 
         private long resolveLastCleanupTime() {
