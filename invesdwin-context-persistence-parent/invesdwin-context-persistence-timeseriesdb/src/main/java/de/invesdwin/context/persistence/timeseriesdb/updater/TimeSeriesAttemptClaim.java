@@ -4,6 +4,7 @@ import java.io.File;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
+import de.invesdwin.context.log.Log;
 import de.invesdwin.context.persistence.timeseriesdb.ITimeSeriesDB;
 import de.invesdwin.util.collections.factory.ILockCollectionFactory;
 import de.invesdwin.util.collections.fast.IFastIterableMap;
@@ -30,6 +31,8 @@ import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLock;
  */
 @NotThreadSafe
 final class TimeSeriesAttemptClaim {
+
+    private static final Log LOG = new Log(TimeSeriesAttemptClaim.class);
 
     //house map factory, not java.util.HashMap: the checkstyle rule that bans the bare constructor applies here too
     private static final ThreadLocal<IFastIterableMap<String, TimeSeriesAttemptClaim>> CLAIMS_BY_THREAD =
@@ -65,6 +68,12 @@ final class TimeSeriesAttemptClaim {
             }
         };
         if (!lock.tryLock()) {
+            //read the reason before close(): after that the lock has no state left to ask, and the refusal is the only
+            //evidence of WHY this attempt deferred to another one. The caller logs the deferral it acts on; without this
+            //line the two shapes - foreign process holding the claim, and an overlapping ask from this JVM - are
+            //indistinguishable in the log.
+            LOG.debug("Attempt claim of table [%s] key [%s] declined at [%s]: %s", table.getName(), key, claimFile,
+                    lock.getLastTryLockFailureReason());
             lock.close();
             return null;
         }

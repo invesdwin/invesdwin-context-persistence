@@ -16,6 +16,7 @@ import de.invesdwin.context.integration.filechannel.info.path.FileChannelPath;
 import de.invesdwin.context.integration.filechannel.info.path.FileChannelPaths;
 import de.invesdwin.context.integration.filechannel.nio.NioFileInfo;
 import de.invesdwin.context.integration.filechannel.nio.atomic.AtomicNioFileChannel;
+import de.invesdwin.context.log.Log;
 import de.invesdwin.context.persistence.timeseriesdb.segmented.SegmentStatus;
 import de.invesdwin.context.persistence.timeseriesdb.updater.TimeSeriesUpdateTransaction;
 import de.invesdwin.util.bean.tuple.ImmutableEntry;
@@ -39,11 +40,14 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
     private static final String DATE_FORMAT = FDate.FORMAT_NUMBER_DATE_TIME_PS;
     private static final String STATUS_EXTENSION = ".status";
 
+    private static final Log LOG = new Log(VersionedTimeSeriesSegmentStatusTable.class);
+
     private final File updateMarkerFile;
     private final AtomicNioFileChannel baseChannel;
     private final File lockDirectory;
     private final int version;
     private long lastUpdateMarkerTouch = FDates.MIN_DATE.millisValue();
+    private long lastUpdateMarkerDeclineWarn = FDates.MIN_DATE.millisValue();
     private final ILock updateMarkerLock = ILockCollectionFactory.getInstance(true)
             .newLock(VersionedTimeSeriesSegmentStatusTable.class.getSimpleName() + "_updateMarkerLock");
 
@@ -135,6 +139,19 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
                     lastUpdateMarkerTouch = nowMillis;
                 } finally {
                     updateMarkerLock.unlock();
+                }
+            } else {
+                //The marker is what tells another process that this generation is still being written, so a touch that
+                //never lands can make a live claim look stale and get stolen. The gate above only closes on a
+                //SUCCESSFUL touch, so a persistently refused lock would warn once per status write: the detail stays at
+                //debug and the warning is rate-limited to one per minute.
+                LOG.debug("Update marker of version [%s] at [%s] not touched: the marker lock is held by another"
+                        + " thread", version, updateMarkerFile);
+                if (Duration.ONE_MINUTE.isLessThanMillis(nowMillis - lastUpdateMarkerDeclineWarn)) {
+                    lastUpdateMarkerDeclineWarn = nowMillis;
+                    LOG.warn("Update marker of version [%s] at [%s] is being refused repeatedly: another thread holds"
+                            + " the marker lock, and if this continues a foreign attempt may read this generation's"
+                            + " claim as stale and take it over", version, updateMarkerFile);
                 }
             }
         }

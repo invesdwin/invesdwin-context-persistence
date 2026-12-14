@@ -697,6 +697,12 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                     } finally {
                         writeUpdateProgressLock.unlock();
                     }
+                } else {
+                    //The progress file is the only thing a waiter, another process, or a later reader can see about a
+                    //long attempt. The interval gate above closes only on a SUCCESSFUL write, so this arm repeats at
+                    //every flush interval while the lock is held elsewhere - hence debug, not warn.
+                    LOG.debug("Update progress of table [%s] key [%s] not written: the progress lock is held",
+                            table.getName(), key);
                 }
             }
         }

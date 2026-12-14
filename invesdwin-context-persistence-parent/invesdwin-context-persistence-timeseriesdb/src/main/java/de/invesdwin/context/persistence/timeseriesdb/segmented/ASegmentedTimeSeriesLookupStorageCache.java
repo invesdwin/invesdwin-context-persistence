@@ -1038,6 +1038,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     protected void retireCurrentVersionSegments(final int retiredVersion) {
         final boolean foreignLease = TimeSeriesDirectoryHashKeyVersionLeaseRegistry.isLeasedByForeignProcess(
                 directoryHashKey, retiredVersion);
+        int declined = 0;
         try (ICloseableIterator<TimeRange> iterator = segmentStatusTable.rangeKeys()) {
             while (true) {
                 final TimeRange rangeKey = iterator.next();
@@ -1050,12 +1051,27 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                         } finally {
                             writeLock.unlock();
                         }
+                    } else {
+                        //The status row below is deleted either way, so a refused lock leaves the segment's DATA behind
+                        //with no status pointing at it - reclaimable, but only by whoever looks. Until now the refusal
+                        //was a bare no-else, so a retired generation with leftover segment files could not be told
+                        //apart from one that was swept: not from the log, not from a suite cell. One line per range is
+                        //a storm when a whole generation is retiring, so the per-range line is debug and the pass says
+                        //how many it left.
+                        declined++;
+                        log.debug("Retiring version [%s] of table [%s]: the segment write lock for range [%s] is held",
+                                retiredVersion, key, rangeKey);
                     }
                 }
                 segmentStatusTable.delete(rangeKey);
             }
         } catch (final NoSuchElementException e) {
             //end reached
+        }
+        if (declined > 0) {
+            log.warn("Retiring version [%s] of table [%s]: [%s] segment write locks were refused, so that many data"
+                    + " ranges stay behind while their status rows are gone - a later reclaim has to find them",
+                    retiredVersion, key, Integer.valueOf(declined));
         }
         TimeSeriesDirectoryHashKeyVersionLeaseRegistry.requestEpochReclaim();
     }
