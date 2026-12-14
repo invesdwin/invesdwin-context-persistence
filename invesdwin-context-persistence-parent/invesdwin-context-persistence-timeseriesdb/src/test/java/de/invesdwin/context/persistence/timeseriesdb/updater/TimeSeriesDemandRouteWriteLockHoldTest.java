@@ -35,21 +35,33 @@ import de.invesdwin.util.time.date.FDateBuilder;
  * The demand route's write-lock hold does not re-create the claim/table cycle that the reordering in
  * ATimeSeriesUpdater.update() removed.
  * <p>
- * A caller may reach the updater while already holding the key's table write lock: the demand frame holds it for its
- * skip verdict and its index pass, and the segment-init route holds across the whole init
- * (ALazyDataUpdater.runUpdateAttemptUnderWriteLock; ASegmentedTimeSeriesLookupStorageCache.maybeInitSegmentSync).
- * Since the reader-window change the demand frame releases that hold before `innerMaybeUpdate`, so this cell's
- * synthetic hold models the shape the init route still produces - and the pairing claim below is about that shape.
+ * A demand layer reaches the updater while already holding the key's table write lock - that is exactly what
+ * ALazyDataUpdater.runUpdateAttemptUnderWriteLock does for the whole attempt. (The segment-init route is NOT an
+ * instance of this shape: ASegmentedTimeSeriesLookupStorageCache:500-544 holds
+ * segmentedTable.getTableLock(segmentedKey), a SEGMENT-keyed lock object, while this lock is the per-key
+ * ATimeSeriesDB.getTableLock(key) - two identities, so a cycle or a window statement about one does not transfer to
+ * the other.)
  * The attempt yields that write lock at every publish boundary and re-asks it while holding its cross-process
  * claim, so this is the shape in which a claim -> table edge could still pair against a table -> claim edge.
  * Measured 2026-12-14, with the detector armed: no PotentialDeadlockException is reported, and the attempt lands
- * every value - because the holder is the current thread, the re-acquire is reentrant, and Guava's
- * CycleDetectingLockFactory records no edge for a lock the thread already holds
+ * every value - because the demand frame still holds the write side, the re-acquire is by the current thread, and
+ * Guava's CycleDetectingLockFactory records no edge for a lock the thread already holds
  * (isAcquiredByCurrentThread on a read/write lock is isWriteLockedByCurrentThread() || readHoldCount > 0).
  * <p>
+ * The same hold is why the publish-then-yield opens NO reader window on this route: one unlock takes the reentrant
+ * count 2 -> 1, the lock stays owned, and the re-acquire succeeds without waiting. Measured with the saved
+ * discriminator (~/claude-scratch/20261214-edge-residual/evidence/LazyDataUpdaterReaderWindowTest.java): across 400
+ * publish boundaries a competing reader of the same key never landed inside the update body. That is not fixed here
+ * on purpose - the frame's hold is also what keeps the derived caches' reload WIPE exclusive: innerMaybeUpdate calls
+ * ATimeSeriesDB.deleteRange (DetrendTimeBarsCache:263 and its siblings), and deleteRange asks the write lock with a
+ * ZERO-wait tryLock and, on refusal, logs an Err record and forces the delete anyway (ATimeSeriesDB:427-438).
+ * Releasing the frame before the body therefore lets a wipe land on a key a reader is holding, which is the shape
+ * DetrendTimeBarsCache:218-224 already refuses for. A correct fix releases the WHOLE reentrant chain at the
+ * boundary, which needs a hold-count accessor that ILock does not have (ILock.java exposes only
+ * isHeldByCurrentThread) - so it is a util-side prerequisite, not a rider on this lane.
+ * <p>
  * If this cell ever reports a cycle, the reordering is no longer sufficient on its own: something has started taking
- * a second table lock identity inside the attempt. The window question for the demand route is pinned by
- * LazyDataUpdaterReaderWindowTest, not here.
+ * a second table lock identity inside the attempt.
  */
 @NotThreadSafe
 public class TimeSeriesDemandRouteWriteLockHoldTest extends ATest {
