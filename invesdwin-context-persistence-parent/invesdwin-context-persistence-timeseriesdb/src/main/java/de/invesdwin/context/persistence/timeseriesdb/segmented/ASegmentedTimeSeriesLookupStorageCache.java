@@ -540,7 +540,12 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                         }
                         return false;
                     } finally {
-                        segmentWriteLock.unlock();
+                        //guarded: the nested update attempt inside this hold yields the whole reentrant chain of this
+                        //thread's holds on the segment-keyed table lock, and a yield that does not take it back leaves
+                        //this init route holding none of it
+                        if (segmentWriteLock.isHeldByCurrentThread()) {
+                            segmentWriteLock.unlock();
+                        }
                     }
                 }
             }
@@ -745,6 +750,14 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         } finally {
             segmentReadLock.unlock();
         }
+    }
+
+    private boolean isSegmentComplete(final SegmentedKey<K> segmentedKey) {
+        //a status read only: never an initialisation. The completeness law of the index prefix must not be paid for
+        //with a whole-history download from inside the index loader - see newPrecedingValueCount()
+        final IReentrantReadWriteLock segmentTableLock = segmentedTable.getTableLock(segmentedKey);
+        final SegmentStatus status = getSegmentStatusWithReadLock(segmentedKey, segmentTableLock);
+        return status != null && status.isComplete();
     }
 
     private TimeSeriesUpdaterResult initSegmentRetry(final SegmentedKey<K> segmentedKey,
@@ -1025,6 +1038,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     protected void retireCurrentVersionSegments(final int retiredVersion) {
         final boolean foreignLease = TimeSeriesDirectoryHashKeyVersionLeaseRegistry.isLeasedByForeignProcess(
                 directoryHashKey, retiredVersion);
+        int declined = 0;
         try (ICloseableIterator<TimeRange> iterator = segmentStatusTable.rangeKeys()) {
             while (true) {
                 final TimeRange rangeKey = iterator.next();
@@ -1037,12 +1051,27 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                         } finally {
                             writeLock.unlock();
                         }
+                    } else {
+                        //The status row below is deleted either way, so a refused lock leaves the segment's DATA behind
+                        //with no status pointing at it - reclaimable, but only by whoever looks. Until now the refusal
+                        //was a bare no-else, so a retired generation with leftover segment files could not be told
+                        //apart from one that was swept: not from the log, not from a suite cell. One line per range is
+                        //a storm when a whole generation is retiring, so the per-range line is debug and the pass says
+                        //how many it left.
+                        declined++;
+                        log.debug("Retiring version [%s] of table [%s]: the segment write lock for range [%s] is held",
+                                retiredVersion, key, rangeKey);
                     }
                 }
                 segmentStatusTable.delete(rangeKey);
             }
         } catch (final NoSuchElementException e) {
             //end reached
+        }
+        if (declined > 0) {
+            log.warn("Retiring version [%s] of table [%s]: [%s] segment write locks were refused, so that many data"
+                    + " ranges stay behind while their status rows are gone - a later reclaim has to find them",
+                    retiredVersion, key, Integer.valueOf(declined));
         }
         TimeSeriesDirectoryHashKeyVersionLeaseRegistry.requestEpochReclaim();
     }
@@ -1143,7 +1172,13 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                          * continue to the beginning to search for an earlier value until we reach the overall
                          * firstValue
                          */
-                        latestValueIndex = getPrecedingValueCount(segmentedKey) + newValueIndex;
+                        final long precedingValueCount = getPrecedingValueCount(segmentedKey);
+                        if (precedingValueCount < 0L) {
+                            //the sentinel must never be added to an index: a prefix gap here means "positional count
+                            //unknown", which is the same outcome as finding nothing in this segment
+                            break;
+                        }
+                        latestValueIndex = precedingValueCount + newValueIndex;
                         break;
                     }
                 }
@@ -1668,7 +1703,14 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                             final ISegmentFinder segmentFinder = getSegmentFinder(key);
                             final TimeRange lastAvailableSegment = segmentFinder.getCacheQueryWithFuture()
                                     .getValue(lastAvailableSegmentTo.addPicoseconds(-1));
-                            getPrecedingValueCount(new SegmentedKey<K>(key, lastAvailableSegment));
+                            final long prefixValueCount = getPrecedingValueCount(
+                                    new SegmentedKey<K>(key, lastAvailableSegment));
+                            if (prefixValueCount < 0L) {
+                                //-1L is the "no bounds / prefix incomplete" sentinel, not a count: the index stays
+                                //unavailable, so reads keep using the value walk (case Value:) and the throttle at
+                                //the top of this method retries once demand has built the missing segment
+                                return;
+                            }
                             synchronized (precedingValueCountCache) {
                                 lookupByIndexAvailable = true;
                             }
@@ -1722,9 +1764,32 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 if (value.equals(beforeSegmentedKey.getSegment())) {
                     break;
                 }
-                //initialize all earlier segments eagerly so that indexes don't change during parallel queries by loading earlier segments
+                /*
+                 * The prefix must be complete for an index count to be stable - that part of the law stays. What must
+                 * not happen here is BUILDING it: this loop runs on the one-thread LOAD_INDEX pool (:103-104), and the
+                 * thread that probes index availability is often inside a live-cache update round holding that
+                 * cache's write lock, so an eager download of every earlier segment turns into a multi-minute wait for
+                 * everyone else. Measured 2026-12-13 00:42 on ptstaging (harvest/jstack-cold-396901-1.txt): the pool
+                 * thread was RUNNABLE here owning the store per-segment write lock 0x00000002177d1a00, while "main"
+                 * sat in parking-to-wait-for on that same lock from getSegmentStatusWithReadLock(:742) via
+                 * maybeInitSegmentSync(:479), itself already holding two other segment locks and
+                 * LiveCacheUpdateLockPolicy.runUpdateRound's cache lock. The prefix walk is NOT a year of daily
+                 * segments for that family: PeriodicalSegmentFinder gives a yearly period a segment unit of YEARS on a
+                 * DECADES base (:213-216, and :278 for the plain-year case), so a DAILY-or-larger key walks whole years
+                 * (two in the store's configured horizon), while the families that actually produce hundreds of segment
+                 * loads are the sub-daily ones - measured in one cold arm's log: 1,323 lines naming
+                 * Time[ONE_MIN] and 652 Time[FIVE_MINS] against 1 Time[DAILY]. 
+                 * A missing prefix segment therefore voids THIS build by returning the same -1L "no bounds" sentinel
+                 * the method already uses (:1707/:1711). It is a sentinel, not a count: isLookupByIndexAvailable()'s
+                 * probe checks the value before flipping the flag, and latestValueIndexLookup() refuses to add it.
+                 * Throwing here was tried and is wrong: getPrecedingValueCount has callers beyond the probe (it is
+                 * reached from deleteAll and from the size paths), and an exception turned 39 cells of the module's
+                 * own segmented-store suites red.
+                 */
                 final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, value);
-                maybeInitSegment(segmentedKey);
+                if (!isSegmentComplete(segmentedKey)) {
+                    return -1L;
+                }
                 precedingValueCount += segmentedTable.getLookupTableCache(segmentedKey).size();
             }
         } catch (final NoSuchElementException e) {

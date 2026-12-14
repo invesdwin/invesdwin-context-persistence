@@ -224,13 +224,18 @@ public class TimeSeriesUpdateTransaction<V> implements ISafeCloseable {
         //attempt holds no data file open mid-segment (the caller rotates onto a fresh file for the next segment), so
         //releasing the table write lock here gives the readers parked on the key's read side their window while the
         //single-writer invariant keeps holding for everything unpublished
-        if (writeLockYield != null && !writeLockYield.yieldAndTryReacquire()) {
-            throw new IncompleteUpdateYieldException(
-                    "Update attempt of hash key [" + parent.getHashKey() + "] published a segment boundary and yielded"
-                            + " the table write lock, but readers of the key kept it past the re-acquisition window of"
-                            + " [" + TimeSeriesProperties.UPDATE_YIELD_ACQUIRE_WRITE_LOCK_TIMEOUT + "] - ending the"
-                            + " attempt cleanly at this boundary; close() publishes what this pass finished, so the"
-                            + " next attempt resumes above it");
+        if (writeLockYield != null) {
+            final TimeSeriesWriteLockYield.YieldOutcome yieldOutcome = writeLockYield.yieldAndTryReacquire();
+            if (yieldOutcome != TimeSeriesWriteLockYield.YieldOutcome.REACQUIRED) {
+                throw new IncompleteUpdateYieldException(
+                        "Update attempt of hash key [" + parent.getHashKey() + "] published a segment boundary and yielded"
+                                + " the table write lock, but the pass cannot continue: [" + yieldOutcome
+                                + "] (re-acquisition window ["
+                                + TimeSeriesProperties.UPDATE_YIELD_ACQUIRE_WRITE_LOCK_TIMEOUT + "], lease "
+                                + writeLockYield.describeGenerationLease() + ") - ending the attempt cleanly at this"
+                                + " boundary; close() publishes what this pass finished, so the next attempt resumes"
+                                + " above it");
+            }
         }
         return true;
     }

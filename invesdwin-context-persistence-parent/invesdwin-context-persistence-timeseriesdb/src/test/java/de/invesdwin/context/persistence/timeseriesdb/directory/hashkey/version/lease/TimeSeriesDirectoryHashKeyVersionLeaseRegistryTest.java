@@ -16,6 +16,8 @@ import de.invesdwin.context.persistence.timeseriesdb.directory.base.TimeSeriesBa
 import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.TimeSeriesDirectoryHashKey;
 import de.invesdwin.context.test.ATest;
 import de.invesdwin.util.assertions.Assertions;
+import de.invesdwin.util.concurrent.lock.file.AtomicNioFileChannelContext;
+import de.invesdwin.util.concurrent.lock.file.FileChannelLock;
 import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLockRegistry;
 import de.invesdwin.util.lang.Files;
 import de.invesdwin.util.time.date.FTimeUnit;
@@ -284,6 +286,81 @@ public class TimeSeriesDirectoryHashKeyVersionLeaseRegistryTest extends ATest {
         Assertions.assertThat(versionOldest.exists())
                 .as("an obsolete version INSIDE a key must still be reclaimed — the guard may not neuter the sweep")
                 .isFalse();
+    }
+
+    /**
+     * The cleanup lock arm used to be an `if (lock.tryLock()) { … }` with no else: a refused ask swept nothing and
+     * logged nothing, so "no sweep line in the run log" could not be told apart from a rate gate - in production and
+     * in a suite cell alike. The refusal is now a reported verdict. It is deterministic here rather than a race:
+     * `FileChannelLock.tryLock()` answers false for a foreign process AND for an overlapping ask from another thread
+     * of this JVM - the two failure reasons it records are OS_LOCK_HELD_BY_OTHER_PROCESS and
+     * OVERLAPPING_FILE_LOCK_BY_OTHER_THREAD - so holding the lock in this cell is exactly that refusal.
+     */
+    @Test
+    public void testTheJanitorReportsACleanupLockRefusalInsteadOfSkippingSilently() throws IOException {
+        final File store = store("declinedCleanup");
+        final TimeSeriesDirectoryHashKey key = newHashKey(store);
+        final File staleVersion = new File(key.getDirectoryHashKeyShared(), "1");
+        final File newestVersion = new File(key.getDirectoryHashKeyShared(), "3");
+        Files.forceMkdir(staleVersion);
+        Files.forceMkdir(newestVersion);
+        final long aged = FDateMillis.nowMillis()
+                - TimeSeriesProperties.RETAIN_OBSOLETE_VERSIONS_THRESHOLD.millisValue() - 60000L;
+        Assertions.assertThat(staleVersion.setLastModified(aged)).isTrue();
+
+        final TimeSeriesDirectoryHashKeyVersionLease lease = TimeSeriesDirectoryHashKeyVersionLeaseRegistry
+                .getOrCreate(key, 3);
+        try {
+            final File heartbeats = heartbeatsDirectory(store);
+            final File cleanupLockFile = new File(heartbeats,
+                    ".version" + AtomicNioFileChannelContext.CLEANUP_MARKER_EXTENSION + ".lock");
+            Files.forceMkdirParent(cleanupLockFile);
+            try (FileChannelLock held = new FileChannelLock(cleanupLockFile)) {
+                Assertions.assertThat(held.tryLock()).as("the cell owns the cleanup lock").isTrue();
+                Assertions.assertThat(TimeSeriesDirectoryHashKeyVersionLeaseRegistry.cleanupObsoleteVersionsOf(
+                        heartbeats))
+                        .as("a refused cleanup lock is reported as a refusal")
+                        .isEqualTo(TimeSeriesDirectoryHashKeyVersionLeaseRegistry.VersionCleanupOutcome
+                                .DECLINED_CLEANUP_LOCK);
+            }
+            Assertions.assertThat(staleVersion.exists()).as("the declined pass deleted nothing").isTrue();
+        } finally {
+            lease.close();
+        }
+    }
+
+    /**
+     * A repeating task that throws is suppressed for good, and nothing ever reads this future - so one context whose
+     * sweep failed switched the version janitor off for the rest of the JVM's life, silently, and obsolete generations
+     * accumulated with no signal. The failure is forced here by planting a DIRECTORY where the sweep writes its
+     * completion marker, so the write throws inside the lock. Without the containment this cell errors out with that
+     * exception instead of returning.
+     */
+    @Test
+    public void testTheJanitorSurvivesAContextThatFailsInsideItsSweep() throws IOException {
+        final File store = store("failingCleanup");
+        final TimeSeriesDirectoryHashKey key = newHashKey(store);
+        final File newestVersion = new File(key.getDirectoryHashKeyShared(), "3");
+        Files.forceMkdir(newestVersion);
+        final TimeSeriesDirectoryHashKeyVersionLease lease = TimeSeriesDirectoryHashKeyVersionLeaseRegistry
+                .getOrCreate(key, 3);
+        final File heartbeats = heartbeatsDirectory(store);
+        final File tempMarker = new File(heartbeats, Files.setExtensionNormalizeFileName(
+                ".version" + AtomicNioFileChannelContext.CLEANUP_MARKER_EXTENSION,
+                AtomicNioFileChannelContext.TMP_SUFFIX));
+        try {
+            Files.forceMkdir(tempMarker);
+            Assertions.assertThat(tempMarker.isDirectory())
+                    .as("the sweep's completion marker cannot be written over a directory")
+                    .isTrue();
+            Assertions.assertThat(TimeSeriesDirectoryHashKeyVersionLeaseRegistry.runVersionCleanupSweepOf(heartbeats))
+                    .as("the failing context is counted, not propagated")
+                    .isEqualTo(1);
+            Assertions.assertThat(newestVersion.exists()).as("the current version is never swept").isTrue();
+        } finally {
+            lease.close();
+            Files.deleteQuietly(tempMarker);
+        }
     }
 
     private String registryKey(final int version) {
