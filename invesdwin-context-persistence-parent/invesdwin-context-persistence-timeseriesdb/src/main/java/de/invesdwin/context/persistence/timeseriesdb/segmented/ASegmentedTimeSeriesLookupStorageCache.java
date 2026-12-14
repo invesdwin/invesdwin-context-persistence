@@ -540,7 +540,12 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                         }
                         return false;
                     } finally {
-                        segmentWriteLock.unlock();
+                        //guarded: the nested update attempt inside this hold yields the whole reentrant chain of this
+                        //thread's holds on the segment-keyed table lock, and a yield that does not take it back leaves
+                        //this init route holding none of it
+                        if (segmentWriteLock.isHeldByCurrentThread()) {
+                            segmentWriteLock.unlock();
+                        }
                     }
                 }
             }

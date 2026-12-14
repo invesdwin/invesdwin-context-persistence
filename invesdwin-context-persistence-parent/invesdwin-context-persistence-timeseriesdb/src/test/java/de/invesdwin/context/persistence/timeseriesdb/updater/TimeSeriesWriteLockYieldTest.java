@@ -22,6 +22,7 @@ import de.invesdwin.context.persistence.timeseriesdb.IncompleteUpdateYieldExcept
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCache;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.ITimeSeriesBaseDirectory;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.TimeSeriesBaseDirectory;
+import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.version.ITimeSeriesDirectoryHashKeyVersion;
 import de.invesdwin.context.persistence.timeseriesdb.storage.memory.MemoryFileSummary;
 import de.invesdwin.context.persistence.timeseriesdb.storage.memory.MemoryFiles;
 import de.invesdwin.context.persistence.timeseriesdb.updater.progress.ITimeSeriesUpdateProgress;
@@ -34,6 +35,8 @@ import de.invesdwin.util.collections.iterable.ICloseableIterator;
 import de.invesdwin.util.collections.iterable.WrapperCloseableIterable;
 import de.invesdwin.util.collections.list.Lists;
 import de.invesdwin.util.concurrent.lock.ILock;
+import de.invesdwin.util.concurrent.lock.readwrite.IReentrantWriteLock;
+import de.invesdwin.util.concurrent.lock.readwrite.IReentrantReadWriteLock;
 import de.invesdwin.util.error.FastNoSuchElementException;
 import de.invesdwin.util.error.Throwables;
 import de.invesdwin.util.lang.Files;
@@ -43,6 +46,7 @@ import de.invesdwin.util.math.Integers;
 import de.invesdwin.util.math.decimal.scaled.Percent;
 import de.invesdwin.util.time.date.FDate;
 import de.invesdwin.util.time.date.FDateBuilder;
+import de.invesdwin.util.time.date.FTimeUnit;
 import de.invesdwin.util.time.date.FDates;
 import de.invesdwin.util.time.date.millis.FDateMillis;
 import de.invesdwin.util.time.duration.Duration;
@@ -467,6 +471,136 @@ public class TimeSeriesWriteLockYieldTest extends ATest {
     /**
      * java.nio is spelled out because this file imports the invesdwin {@link Files} helper for the store directories.
      */
+    /**
+     * The demand route holds the key's table write lock TWICE - the frame in
+     * {@code ALazyDataUpdater.runUpdateAttemptUnderWriteLock} plus this attempt's own re-acquire of the same object -
+     * so a yield that unlocks once moves the count from 2 to 1 and the lock is still owned: the re-acquire then
+     * succeeds reentrantly and no reader anywhere can land. That is the inertness measured on 2026-12-14. This cell
+     * pins the released state directly, in one thread, through the lease's window seam: inside the window this thread
+     * holds no level and the key's read side is acquirable.
+     */
+    @Test
+    public void testTheYieldReleasesEveryLevelOfTheChainNotJustOne() {
+        final ATimeSeriesDB<String, FDate> table = newTable("chainRelease");
+        final IReentrantReadWriteLock tableLock = table.getTableLock(KEY);
+        final IReentrantWriteLock writeLock = tableLock.writeLock();
+        writeLock.lock();   //the frame's level
+        writeLock.lock();   //the attempt's own level on the same object, same thread
+        Assertions.assertThat(writeLock.getHoldCount())
+                .as("the demand route's hold shape: two levels of one lock")
+                .isEqualTo(2);
+
+        final TimeSeriesWriteLockYield yield = new TimeSeriesWriteLockYield(writeLock,
+                new Duration(250, FTimeUnit.MILLISECONDS),
+                () -> table.getLookupTableCache(KEY).getDirectoryHashKeyVersionMemory().getParent().getVersion());
+        final int[] heldInWindow = { -1 };
+        final boolean[] readSideOpenInWindow = { false };
+        yield.setWindowObserver(() -> {
+            heldInWindow[0] = writeLock.getHoldCount();
+            final ILock readLock = tableLock.readLock();
+            readSideOpenInWindow[0] = readLock.tryLockNoInterrupt(new Duration(50, FTimeUnit.MILLISECONDS));
+            if (readSideOpenInWindow[0]) {
+                readLock.unlock();
+            }
+        });
+
+        Assertions.assertThat(yield.yieldAndTryReacquire())
+                .as("with nobody contending, the whole chain comes back")
+                .isEqualTo(TimeSeriesWriteLockYield.YieldOutcome.REACQUIRED);
+        Assertions.assertThat(heldInWindow[0]).as("inside the window this thread holds no level at all").isZero();
+        Assertions.assertThat(readSideOpenInWindow[0]).as("a reader can take the key's read side inside the window")
+                .isTrue();
+        Assertions.assertThat(writeLock.getHoldCount()).as("both levels are back before the next batch").isEqualTo(2);
+
+        //the attempt's end path gives back only its OWN level: the demand frame above it still has one, and its finally
+        //releases that. Handing both back here would strip the outer region the moment the attempt closed, which is a
+        //different invariant from the window this class exists to open - and it is the bug the module suite caught when
+        //the end path released the whole chain (IllegalMonitorStateException in the demand-frame fixture).
+        yield.releaseIfHeld();
+        Assertions.assertThat(writeLock.getHoldCount())
+                .as("the attempt released its level; the frame's level survives the attempt end")
+                .isEqualTo(1);
+        writeLock.unlock();
+    }
+
+    /**
+     * A yield whose re-acquire cannot succeed (here: the read side is still held, so the write ask times out) leaves
+     * this thread holding NO level of the lock, outer frames included - that is the state every enclosing finally must
+     * survive by guarding, and it is why the demand and init routes no longer unlock blindly. The end path is then a
+     * no-op rather than a second release.
+     */
+    @Test
+    public void testAFailedReAcquireLeavesNoLevelHeldAndTheEndPathANoOp() {
+        final ATimeSeriesDB<String, FDate> table = newTable("failedReacquire");
+        final IReentrantReadWriteLock tableLock = table.getTableLock(KEY);
+        final IReentrantWriteLock writeLock = tableLock.writeLock();
+        writeLock.lock();   //frame
+        writeLock.lock();   //attempt
+        final TimeSeriesWriteLockYield yield = new TimeSeriesWriteLockYield(writeLock,
+                new Duration(250, FTimeUnit.MILLISECONDS),
+                () -> table.getLookupTableCache(KEY).getDirectoryHashKeyVersionMemory().getParent().getVersion());
+        final ILock[] heldRead = new ILock[1];
+        yield.setWindowObserver(() -> {
+            final ILock readLock = tableLock.readLock();
+            //a thread holding the read side cannot take the write side over itself, so this hold is what keeps the
+            //re-acquisition refused for the whole window - deterministic, not a race against 5 ms
+            if (readLock.tryLockNoInterrupt(new Duration(50, FTimeUnit.MILLISECONDS))) {
+                heldRead[0] = readLock;
+            }
+        });
+
+        Assertions.assertThat(yield.yieldAndTryReacquire())
+                .as("the write ask is refused while the read side is held")
+                .isEqualTo(TimeSeriesWriteLockYield.YieldOutcome.LOCK_KEPT_BY_READERS);
+        Assertions.assertThat(heldRead[0]).as("the window really was open: the read side was acquirable").isNotNull();
+        Assertions.assertThat(writeLock.getHoldCount())
+                .as("no level of the write lock is left with this thread, the frame's included")
+                .isZero();
+        yield.releaseIfHeld();
+        Assertions.assertThat(yield.isHeld()).as("the end path owns nothing to release").isFalse();
+        Assertions.assertThat(writeLock.getHoldCount()).as("and it did not unlock into someone else's hold").isZero();
+        heldRead[0].unlock();
+    }
+
+    /**
+     * A wipe of this key's generation ({@code ATimeSeriesDB.deleteRange} -&gt;
+     * {@code TimeSeriesLookupStorageCache.deleteAll}, whose first act is incrementing the version lease) needs no
+     * update claim, and today it forces its way past a held table lock anyway - so the chain-releasing yield makes it
+     * land cleanly inside the window instead. Continuing afterwards would write later segments into the NEW generation
+     * while the transaction's offsets and {@code prevSummary} chain from the deleted one, and
+     * {@code MemoryFiles.assertMaybeFirstSummary} cannot see that (it only checks the offset triple's internal
+     * consistency, :144-168). The lease detects the moved token, ends the attempt and leaves this thread holding
+     * nothing - which is exactly the state that makes the frame's guarded finally correct rather than lucky.
+     */
+    @Test
+    public void testAForeignWipeInsideTheWindowEndsTheAttemptAtThePublishedBoundary() throws Exception {
+        final ATimeSeriesDB<String, FDate> table = newTable("generationMoved");
+        final IReentrantWriteLock writeLock = table.getTableLock(KEY).writeLock();
+        //the token must be read from the SAME lookup-cache instance the attempt holds, exactly as ATimeSeriesUpdater
+        //does (its `lookupTable` field): deleteAll() clears the db's cache map, so re-asking getLookupTableCache after
+        //the wipe hands back a fresh instance whose lease never moved - the guard would have been a silent no-op
+        final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
+        final ITimeSeriesDirectoryHashKeyVersion versionLease = lookup.getDirectoryHashKeyVersionMemory().getParent();
+        //the lease only moves for a POPULATED generation (incrementVersion reuses an unpopulated one as a clean
+        //slate, TimeSeriesDirectoryHashKeyVersion:122-124) - which is exactly the state a mid-pass wipe meets, since
+        //the pass has published by then
+        Files.touch(versionLease.getUpdatedMarkerFile());
+        writeLock.lock();
+        writeLock.lock();
+        final TimeSeriesWriteLockYield yield = new TimeSeriesWriteLockYield(writeLock,
+                new Duration(250, FTimeUnit.MILLISECONDS),
+                () -> versionLease.getVersion());
+        yield.setWindowObserver(() -> table.deleteRange(KEY));
+
+        Assertions.assertThat(yield.yieldAndTryReacquire())
+                .as("a moved generation ends the attempt instead of bridging two of them")
+                .isEqualTo(TimeSeriesWriteLockYield.YieldOutcome.GENERATION_MOVED);
+        Assertions.assertThat(writeLock.getHoldCount())
+                .as("after a failed yield this thread holds no level, so every enclosing finally must guard")
+                .isZero();
+        Assertions.assertThat(yield.isHeld()).as("the lease itself owns nothing to release").isFalse();
+    }
+
     private static byte[] readAllBytes(final File file) throws Exception {
         return java.nio.file.Files.readAllBytes(file.toPath());
     }

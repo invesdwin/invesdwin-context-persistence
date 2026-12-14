@@ -31,6 +31,7 @@ import de.invesdwin.context.log.Log;
 import de.invesdwin.context.persistence.timeseriesdb.ATimeSeriesDB;
 import de.invesdwin.context.persistence.timeseriesdb.IncompleteUpdateRetryableException;
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesProperties;
+import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCache;
 import de.invesdwin.util.collections.iterable.ICloseableIterable;
 import de.invesdwin.util.concurrent.future.Futures;
 import de.invesdwin.util.concurrent.graph.WaitForGraph;
@@ -362,7 +363,7 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
 
             @Override
             protected Void callRetry() {
-                runUpdateAttemptUnderWriteLock(newUpdateCheck);
+                runUpdateAttemptUnderClaim(newUpdateCheck);
                 return null;
             }
 
@@ -381,10 +382,60 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
     }
 
     /**
-     * One update attempt: acquire the key's table write lock, run the update body, release the lock again. A failure
-     * always leaves the table unlocked, so the loop's back-off happens while readers of the key are free to land.
+     * One update attempt: claim the key, run the index pass under a claim-then-table acquisition, run the update body,
+     * release both again. A failure always leaves the table unlocked, so the loop's back-off happens while readers of
+     * the key are free to land.
+     * <p>
+     * The claim comes FIRST, and that ordering is the point. The pass re-enters this key's table write lock from
+     * inside its claim (the store's nested-init and publish-yield paths do), so a frame holding the table write lock
+     * across the attempt made the attempt's claim ask a {@code table -> claim} edge - the mirror of the
+     * {@code claim -> table} edge the publish-then-yield necessarily creates when it takes the chain back. Two edges in
+     * opposite directions on one pair is what the cycle detector reported as an unbounded mutual wait between two
+     * updaters of one key (measured 2026-12-14 02:03:29, thread ChartView_LOADI). Claiming here, at the layer that then
+     * asks for the table lock, leaves every acquisition on this route reading claim -&gt; table.
+     * <p>
+     * Nothing about the exclusion weakens: while this thread holds the claim no other attempt can start for the key
+     * (the claim is the cross-process attempt token, not a hint), and the index refresh and the derived caches' key
+     * wipe each take the table write lock themselves - uncontended, because this frame no longer holds it, so they no
+     * longer depend on reentrancy to be exclusive.
      */
-    private void runUpdateAttemptUnderWriteLock(final FDate newUpdateCheck) {
+    private void runUpdateAttemptUnderClaim(final FDate newUpdateCheck) {
+        final TimeSeriesLookupStorageCache<K, V> lookupTable = getTable().getLookupTableCache(getKey());
+        final TimeSeriesAttemptClaim claim = TimeSeriesAttemptClaim.acquire(getTable(), getKey(),
+                lookupTable.getUpdateProgressFile());
+        try {
+            if (claim != null) {
+                updateIndexUnderTableLock(lookupTable);
+            }
+            //the attempt adopts this claim (ATimeSeriesUpdater.update() looks it up), so the wipe every derived cache
+            //starts with, and the pass that follows it, run inside the claim
+            innerMaybeUpdate(getKey());
+            if (claim == null) {
+                //another attempt owns the claim: the call above took the updater's remote-adoption path, and the index
+                //refresh goes after that rather than before - taking the table lock first would put a claim ask
+                //underneath it, which is the inversion this method exists to remove
+                updateIndexUnderTableLock(lookupTable);
+            }
+            LazyDataUpdaterProperties.maybeUpdateFinished(getUpdaterId());
+            //update timestamp only at the end if successful
+            lastUpdateCheck = newUpdateCheck;
+            lastResetIndex = getTable().getLastResetIndex();
+        } finally {
+            if (claim != null) {
+                //unwinds on EVERY path, including a refused table acquire inside the index refresh: a beating claim
+                //with no attempt behind it pins the key for HEARTBEAT_TIMEOUT
+                claim.release();
+            }
+        }
+    }
+
+    /**
+     * The index refresh of an attempt, under the key's table write lock. The wait is the attempt's bounded, queued one
+     * (a zero-wait probe never joins the queue, and on this non-fair read-write lock new readers barge past a writer
+     * that is not queued), and a refusal surfaces as the skip verdict so the demand read retries rather than reading
+     * interior holes another context will fill later.
+     */
+    private void updateIndexUnderTableLock(final TimeSeriesLookupStorageCache<K, V> lookupTable) {
         final ILock writeLock = getTable().getTableLock(getKey()).writeLock();
         //this thread's own read holds must never be the reason its own attempt is refused (a pool thread that is
         //parked in an update task can also be the one holding an open iterator of the same key, and a read hold that
@@ -401,14 +452,11 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
                 throw newUpdateSkippedForActiveIterators();
             }
             try {
-                getTable().getLookupTableCache(getKey()).maybeUpdateIndex();
-                innerMaybeUpdate(getKey());
-                LazyDataUpdaterProperties.maybeUpdateFinished(getUpdaterId());
-                //update timestamp only at the end if successful
-                lastUpdateCheck = newUpdateCheck;
-                lastResetIndex = getTable().getLastResetIndex();
+                lookupTable.maybeUpdateIndex();
             } finally {
-                writeLock.unlock();
+                if (writeLock.isHeldByCurrentThread()) {
+                    writeLock.unlock();
+                }
             }
         } finally {
             restoreOwnTableReadHolds(parkedReadHolds);

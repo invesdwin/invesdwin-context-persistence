@@ -35,6 +35,7 @@ import de.invesdwin.util.concurrent.graph.WaitForGraph;
 import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLock;
 import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLockRegistry;
 import de.invesdwin.util.concurrent.lock.readwrite.IReentrantReadWriteLock;
+import de.invesdwin.util.concurrent.lock.readwrite.IReentrantWriteLock;
 import de.invesdwin.util.concurrent.loop.LoopInterruptedCheck;
 import de.invesdwin.util.concurrent.reference.IMutableReference;
 import de.invesdwin.util.concurrent.reference.MutableReference;
@@ -161,65 +162,18 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
             //It is not only a graph edge: a thread that loses the claim used to park in trackRemoteUpdate WHILE
             //holding the write lock, and the claim holder parks on that very write lock with a plain lock() - an
             //unbounded mutual wait between two updaters of one key.
-            final File updateLockFile = new File(updateProgressFile.getAbsolutePath() + ".lock");
-            final String graphKey = WaitForGraph.newKey(table.getName(), newKeyStr());
-            final HeartbeatFileChannelLock updateLock = new HeartbeatFileChannelLock(updateLockFile) {
-                @Override
-                protected boolean isThreadLockEnabled() {
-                    return true;
-                }
-            };
-            if (!updateLock.tryLock()) {
-                //trackRemoteUpdate only reads the progress markers and waits for the foreign attempt: it never touches
-                //the table, so on THIS route the wait no longer holds this key's write lock. Stated narrowly, because
-                //it is not the whole story: the demand layer can arrive here already holding it -
-                //ALazyDataUpdater.runUpdateAttemptUnderWriteLock takes getTable().getTableLock(key).writeLock() and
-                //calls innerMaybeUpdate(getKey()) under it, and ASegmentedTimeSeriesLookupStorageCache takes the same
-                //write lock across initSegmentWithStatusHandling. What this reorder removes is the attempt's OWN
-                //table -> claim edge, which is the one that paired against the publish-then-yield's claim -> table
-                //re-acquire in the detector's report (the new cell measures exactly that pair); whether an update
-                //demand may run under the key's write lock at all is a separate decision.
-                return trackRemoteUpdate(updateLock, graphKey);
+            //the claim + table-write prologue is a method of its own: this body was at 2,325 NPath against a 2,000
+            //ceiling once the adoption branch landed, and the branch combinations that matter (adopt vs ask, refused
+            //acquire, interrupted acquire) belong together anyway
+            final UpdatePrologue prologue = prepareUpdatePrologue(segmentTableLock);
+            if (prologue.remoteHandoffLock != null) {
+                //another attempt owns this key's claim: read its markers and adopt its state, taking no table lock
+                return trackRemoteUpdate(prologue.remoteHandoffLock, prologue.graphKey);
             }
-            //register the heartbeat pin in the wait-for graph at acquisition time (not at result construction): the chained-wait danger lives in the doUpdate() below, where nested source demands can otherwise close a cycle onto this very pin
-            WaitForGraph.pinAcquired(graphKey);
-            final ILock segmentWriteLock = segmentTableLock.writeLock();
-            final boolean segmentWriteLockAcquired;
-            try {
-                //The previous attempt's markers go as soon as WE own the claim, not after the write-lock wait: a
-                //second updater that loses the claim reads 'update.finished' in its very first loop iteration, and
-                //with the delete still behind this wait it would adopt a stale boundary from an attempt that already
-                //closed while the current holder has mutated nothing yet.
-                Files.deleteQuietly(updateFinishedFile);
-                Files.deleteQuietly(updateProgressFile);
-                segmentWriteLockAcquired = segmentWriteLock.tryLock(TimeSeriesProperties.ACQUIRE_WRITE_LOCK_TIMEOUT);
-            } catch (final InterruptedException e) {
-                releaseClaim(graphKey, updateLock);
-                throw new RuntimeException(e);
-            } catch (final RuntimeException e) {
-                //The claim is now taken BEFORE the write lock, so this is the one acquisition that can fail while a
-                //live claim is held. It must unwind: an unclosed HeartbeatFileChannelLock keeps beating for
-                //HEARTBEAT_TIMEOUT with no attempt behind it, the registry holds only a weak reference, and the
-                //cycle detector's own THROW policy fires here (Guava runs aboutToAcquire before tryLock), so the
-                //very diagnostic run would leak the key for two minutes.
-                releaseClaim(graphKey, updateLock);
-                throw e;
-            }
-            if (!segmentWriteLockAcquired) {
-                //nothing of the attempt has started yet, so this unwinds the claim only - no reclaim, exactly as before
-                releaseClaim(graphKey, updateLock);
-                throw segmentWriteLock.getLockTrace()
-                        .handleLockException(segmentWriteLock.getName(),
-                                new FastRetryLaterPendingRuntimeException(RetryLaterPendingRuntimeException.PENDING_PREFIX +
-                                        "Write lock could not be acquired for table [" + table.getName() + "] and key ["
-                                                + key + "]. Please ensure all iterators are closed!"));
-            }
-            //publish-then-yield: the attempt owns the table write lock for its pass, but every boundary commit of its
-            //update transaction releases it (bounded re-acquisition) so iterators parked on the key's read side get a
-            //window instead of freezing this writer's frontier; a failed re-acquisition ends the attempt cleanly at
-            //the published boundary, and the lease keeps the end path releasing the lock exactly once
-            final TimeSeriesWriteLockYield writeLockYield = new TimeSeriesWriteLockYield(segmentWriteLock,
-                    TimeSeriesProperties.UPDATE_YIELD_ACQUIRE_WRITE_LOCK_TIMEOUT);
+            final HeartbeatFileChannelLock updateLock = prologue.updateLock;
+            final String graphKey = prologue.graphKey;
+            final boolean claimAdopted = prologue.claimAdopted;
+            final TimeSeriesWriteLockYield writeLockYield = prologue.writeLockYield;
             try {
                 try {
                     //the markers were already cleared with the claim (see above)
@@ -238,10 +192,12 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                     //files are referenced by the generation it just published and stay; everything provably
                     //unreferenced and older than RETAIN_OBSOLETE_EPOCHS_THRESHOLD goes when the janitor gets to it.
                     TimeSeriesEpochReclaim.scheduleObsoleteEpochsReclaim(lookupTable);
-                    return new TimeSeriesUpdaterResult(maxTime, updateLock, updateProgressFile, updateFinishedFile,
-                            graphKey);
+                    //an adopted claim stays owned by the demand frame: handing the lock (and its pin) to the result
+                    //would let result.close() release a claim the frame still needs for the rest of its attempt
+                    return new TimeSeriesUpdaterResult(maxTime, claimAdopted ? null : updateLock, updateProgressFile,
+                            updateFinishedFile, claimAdopted ? null : graphKey);
                 } catch (final Throwable t) {
-                    releaseClaim(graphKey, updateLock);
+                    releaseClaimIfOwned(claimAdopted, graphKey, updateLock);
                     //this attempt's transaction published everything it FINISHED when it closed, so the abort leaves
                     //exactly one kind of garbage: the data file that was still open when the source died, which no
                     //published generation names. Reclaim it best effort right away; the published-generation reference
@@ -288,6 +244,122 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
     private static void releaseClaim(final String graphKey, final HeartbeatFileChannelLock updateLock) {
         WaitForGraph.pinReleased(graphKey, Thread.currentThread());
         updateLock.close();
+    }
+
+    /**
+     * The attempt's lock prologue: adopt the demand layer's claim or take one here, then take the key's table write
+     * lock, and unwind the claim if anything between the two fails. Extracted from {@link #update()} both to keep that
+     * body inside its complexity ceiling and because the three failure arms belong together: an interrupted acquire and
+     * a refused acquire must both release a claim this attempt owns and must BOTH leave an adopted claim alone.
+     * A non-null {@code remoteHandoffLock} means "somebody else owns the claim" and the caller defers to
+     * {@link #trackRemoteUpdate}.
+     */
+    private UpdatePrologue prepareUpdatePrologue(final IReentrantReadWriteLock segmentTableLock) {
+            final File updateLockFile = new File(updateProgressFile.getAbsolutePath() + ".lock");
+            //the demand layer may already own this key's claim, taken BEFORE any table write lock so that every
+            //acquisition on that route reads claim -> table and never the reverse. Adopting it here is not an
+            //optimisation: asking again for the same claim file from the same JVM is refused by the overlapping-ask arm
+            //(FileChannelLock:160-164), which would send this attempt down the remote-update adoption path for a claim
+            //this very thread owns. The frame keeps ownership, so no path below may close an adopted claim.
+            final TimeSeriesAttemptClaim outerClaim = TimeSeriesAttemptClaim.find(updateProgressFile);
+            final boolean claimAdopted = outerClaim != null;
+            final String graphKey = claimAdopted ? outerClaim.getGraphKey()
+                    : WaitForGraph.newKey(table.getName(), newKeyStr());
+            final HeartbeatFileChannelLock updateLock;
+            if (claimAdopted) {
+                updateLock = outerClaim.getUpdateLock();
+            } else {
+                updateLock = new HeartbeatFileChannelLock(updateLockFile) {
+                    @Override
+                    protected boolean isThreadLockEnabled() {
+                        return true;
+                    }
+                };
+                if (!updateLock.tryLock()) {
+                    //trackRemoteUpdate only reads the progress markers and waits for the foreign attempt: it never
+                    //touches the table, so on THIS route the wait no longer holds this key's write lock. Stated
+                    //narrowly, because it is not the whole story: ASegmentedTimeSeriesLookupStorageCache still takes
+                    //the segment-keyed write lock across initSegmentWithStatusHandling, and the publish-then-yield
+                    //releases that whole chain at a boundary - TimeSeriesWriteLockYield exists for exactly that nesting.
+                    return new UpdatePrologue(null, graphKey, false, null, updateLock);
+                }
+                //register the heartbeat pin in the wait-for graph at acquisition time (not at result construction): the chained-wait danger lives in the doUpdate() below, where nested source demands can otherwise close a cycle onto this very pin
+                WaitForGraph.pinAcquired(graphKey);
+            }
+            final IReentrantWriteLock segmentWriteLock = segmentTableLock.writeLock();
+            final boolean segmentWriteLockAcquired;
+            try {
+                //The previous attempt's markers go as soon as WE own the claim, not after the write-lock wait: a
+                //second updater that loses the claim reads 'update.finished' in its very first loop iteration, and
+                //with the delete still behind this wait it would adopt a stale boundary from an attempt that already
+                //closed while the current holder has mutated nothing yet.
+                Files.deleteQuietly(updateFinishedFile);
+                Files.deleteQuietly(updateProgressFile);
+                segmentWriteLockAcquired = segmentWriteLock.tryLock(TimeSeriesProperties.ACQUIRE_WRITE_LOCK_TIMEOUT);
+            } catch (final InterruptedException e) {
+                releaseClaimIfOwned(claimAdopted, graphKey, updateLock);
+                throw new RuntimeException(e);
+            } catch (final RuntimeException e) {
+                //The claim is now taken BEFORE the write lock, so this is the one acquisition that can fail while a
+                //live claim is held. It must unwind: an unclosed HeartbeatFileChannelLock keeps beating for
+                //HEARTBEAT_TIMEOUT with no attempt behind it, the registry holds only a weak reference, and the
+                //cycle detector's own THROW policy fires here (Guava runs aboutToAcquire before tryLock), so the
+                //very diagnostic run would leak the key for two minutes.
+                releaseClaimIfOwned(claimAdopted, graphKey, updateLock);
+                throw e;
+            }
+            if (!segmentWriteLockAcquired) {
+                //nothing of the attempt has started yet, so this unwinds the claim only - no reclaim, exactly as before
+                releaseClaimIfOwned(claimAdopted, graphKey, updateLock);
+                throw segmentWriteLock.getLockTrace()
+                        .handleLockException(segmentWriteLock.getName(),
+                                new FastRetryLaterPendingRuntimeException(RetryLaterPendingRuntimeException.PENDING_PREFIX +
+                                        "Write lock could not be acquired for table [" + table.getName() + "] and key ["
+                                                + key + "]. Please ensure all iterators are closed!"));
+            }
+            //publish-then-yield: the attempt owns the table write lock for its pass, but every boundary commit of its
+            //update transaction releases EVERY level this thread holds on it (bounded re-acquisition) so iterators
+            //parked on the key's read side get a window instead of freezing this writer's frontier - a single unlock is
+            //not a window when the demand frame holds the same object reentrantly (a hold count of 2 goes to 1, still
+            //owned, and the tryLock then succeeds by construction). A failed re-acquisition, an interrupted one, or a
+            //wipe of this key's generation inside the window ends the attempt cleanly at the published boundary, and
+            //the lease keeps every end path releasing exactly the levels it still holds - no enclosing finally may
+            //unlock blindly any more, which is why ALazyDataUpdater's own release is guarded
+            final TimeSeriesWriteLockYield writeLockYield = new TimeSeriesWriteLockYield(segmentWriteLock,
+                    TimeSeriesProperties.UPDATE_YIELD_ACQUIRE_WRITE_LOCK_TIMEOUT,
+                    () -> lookupTable.getDirectoryHashKeyVersionMemory().getParent().getVersion());
+        return new UpdatePrologue(updateLock, graphKey, claimAdopted, writeLockYield, null);
+    }
+
+    @NotThreadSafe
+    private static final class UpdatePrologue {
+        private final HeartbeatFileChannelLock updateLock;
+        private final String graphKey;
+        private final boolean claimAdopted;
+        private final TimeSeriesWriteLockYield writeLockYield;
+        private final HeartbeatFileChannelLock remoteHandoffLock;
+
+        private UpdatePrologue(final HeartbeatFileChannelLock updateLock, final String graphKey,
+                final boolean claimAdopted, final TimeSeriesWriteLockYield writeLockYield,
+                final HeartbeatFileChannelLock remoteHandoffLock) {
+            this.updateLock = updateLock;
+            this.graphKey = graphKey;
+            this.claimAdopted = claimAdopted;
+            this.writeLockYield = writeLockYield;
+            this.remoteHandoffLock = remoteHandoffLock;
+        }
+    }
+
+    /**
+     * The same unwind, but only for a claim this attempt actually acquired. An adopted claim belongs to the demand
+     * frame that took it before any table write lock was asked, and that frame's finally is the one that releases the
+     * pin and closes the lock - closing it here would leave the frame's remaining work running with no claim at all.
+     */
+    private static void releaseClaimIfOwned(final boolean claimAdopted, final String graphKey,
+            final HeartbeatFileChannelLock updateLock) {
+        if (!claimAdopted) {
+            releaseClaim(graphKey, updateLock);
+        }
     }
 
     private TimeSeriesUpdaterResult trackRemoteUpdate(final HeartbeatFileChannelLock updateLock,

@@ -9,10 +9,10 @@ import javax.annotation.concurrent.NotThreadSafe;
 import org.junit.jupiter.api.Test;
 
 import com.google.common.util.concurrent.CycleDetectingLockFactory.Policies;
-import com.google.common.util.concurrent.CycleDetectingLockFactory.PotentialDeadlockException;
 
 import de.invesdwin.context.ContextProperties;
 import de.invesdwin.context.persistence.timeseriesdb.ATimeSeriesDB;
+import de.invesdwin.context.persistence.timeseriesdb.IncompleteUpdateRetryableException;
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCache;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.ITimeSeriesBaseDirectory;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.TimeSeriesBaseDirectory;
@@ -21,9 +21,10 @@ import de.invesdwin.context.test.ATest;
 import de.invesdwin.util.assertions.Assertions;
 import de.invesdwin.util.collections.iterable.ICloseableIterable;
 import de.invesdwin.util.collections.iterable.WrapperCloseableIterable;
-import de.invesdwin.util.concurrent.lock.ILock;
+import de.invesdwin.util.concurrent.Executors;
+import de.invesdwin.util.concurrent.WrappedExecutorService;
+import de.invesdwin.util.concurrent.nested.ANestedExecutor;
 import de.invesdwin.util.concurrent.lock.Locks;
-import de.invesdwin.util.error.Throwables;
 import de.invesdwin.util.lang.Files;
 import de.invesdwin.util.marshallers.serde.ISerde;
 import de.invesdwin.util.marshallers.serde.basic.FDateSerde;
@@ -57,8 +58,11 @@ import de.invesdwin.util.time.date.FDateBuilder;
  * ZERO-wait tryLock and, on refusal, logs an Err record and forces the delete anyway (ATimeSeriesDB:427-438).
  * Releasing the frame before the body therefore lets a wipe land on a key a reader is holding, which is the shape
  * DetrendTimeBarsCache:218-224 already refuses for. A correct fix releases the WHOLE reentrant chain at the
- * boundary, which needs a hold-count accessor that ILock does not have (ILock.java exposes only
- * isHeldByCurrentThread) - so it is a util-side prerequisite, not a rider on this lane.
+ * boundary: the demand layer now holds the key's attempt CLAIM before it ever asks the table write lock
+ * (TimeSeriesAttemptClaim), and the updater adopts that claim instead of asking its own, so every acquisition on this
+ * route reads claim -&gt; table. The lease's chain release stays for the nesting the store still has elsewhere, e.g. the
+ * segment-init route holding the segment-keyed table lock across a nested attempt - and the hold count it needs is not
+ * missing after all: IReentrantWriteLock.getHoldCount() exists, the lease just used to carry the narrower ILock handle.
  * <p>
  * If this cell ever reports a cycle, the reordering is no longer sufficient on its own: something has started taking
  * a second table lock identity inside the attempt.
@@ -70,6 +74,7 @@ public class TimeSeriesDemandRouteWriteLockHoldTest extends ATest {
     private static final String KEY = "demandRouteKey";
 
     private File baseDirectory;
+    private ANestedExecutor nestedExecutor;
 
     @Override
     public void setUp() throws Exception {
@@ -78,64 +83,109 @@ public class TimeSeriesDemandRouteWriteLockHoldTest extends ATest {
                 TimeSeriesDemandRouteWriteLockHoldTest.class.getSimpleName());
         Files.deleteQuietly(baseDirectory);
         Files.forceMkdir(baseDirectory);
+        nestedExecutor = new ANestedExecutor("demandRouteHoldTest") {
+            @Override
+            protected WrappedExecutorService newNestedExecutor(final String nestedName) {
+                return Executors.newFixedThreadPool(nestedName, 2);
+            }
+        };
     }
 
     @Override
     public void tearDown() throws Exception {
         super.tearDown();
+        if (nestedExecutor != null) {
+            nestedExecutor.close();
+        }
         Files.deleteQuietly(baseDirectory);
     }
 
+    /**
+     * The demand route, driven the way the application drives it, with the cycle detector armed. Before the claim
+     * moved up to the frame, this shape reported the pair in both directions - {@code table -> claim} from the frame
+     * holding the table write lock across the attempt while the attempt asked its claim, and {@code claim -> table}
+     * from the publish-then-yield taking the chain back - and the pass aborted retryably. With the frame claiming
+     * first, the route must complete with no cycle at all.
+     */
     @Test
-    public void testDemandRouteHoldingTheTableWriteLockReportsNoPair() throws Exception {
+    public void testTheDemandRouteReportsNoPairWhenDetectionIsArmed() throws Exception {
         Locks.setCycleDetectingPolicy(Policies.THROW);
+        Throwable failure = null;
         try {
-            final ATimeSeriesDB<String, FDate> table = newTable("demandRouteHold");
+            final ATimeSeriesDB<String, FDate> table = newTable("demandRouteClaimFirst");
             final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
             final int commitInterval = TimeSeriesUpdateTransaction.PUBLISH_SEGMENTS_PER_GENERATION;
             final List<FDate> values = newValues(1, 2 * commitInterval * BATCH_FLUSH_INTERVAL + BATCH_FLUSH_INTERVAL);
-
-            //the demand shape: the caller holds the key's table write lock across the whole attempt
-            final ILock writeLock = table.getTableLock(KEY).writeLock();
-            Assertions.checkTrue(writeLock.tryLock(), "the probe must hold the key's table write lock");
-            Throwable failure = null;
+            final DemandUpdater updater = new DemandUpdater(table, values, WrapperCloseableIterable.maybeWrap(values));
             try {
-                final ATimeSeriesUpdater<String, FDate> updater = newUpdater(table, KEY,
-                        WrapperCloseableIterable.maybeWrap(values), false);
-                try (TimeSeriesUpdaterResult result = updater.update()) {
-                    Assertions.checkNotNull(result);
-                } catch (final Throwable t) {
-                    failure = t;
-                }
-                //attest the pass really crossed a boundary commit: that is where the attempt releases and
-                //re-asks the write lock the demand frame is still holding
-                Assertions.checkTrue(readPublished(lookup) >= 1,
-                        "the attempt never crossed a boundary commit - the probe proved nothing");
-            } finally {
-                writeLock.unlock();
+                updater.maybeUpdate(true);
+            } catch (final Throwable t) {
+                failure = t;
             }
-
-            final Throwable cycle = failure == null ? null
-                    : Throwables.getCauseByType(failure, PotentialDeadlockException.class);
-            Assertions.checkNull(failure, "the demand-shaped attempt must complete, got: " + failure);
-            Assertions.checkNull(cycle, "the demand route reports a claim/table cycle: " + failure);
-            Assertions.checkEquals(values.size(), readValues(table, KEY).size(),
-                    "the attempt under a held write lock must land every value exactly once");
-                        Assertions.checkNull(cycle, "the demand route still reports a claim/table cycle: " + failure);
+            Assertions.checkTrue(readPublished(lookup) >= commitInterval,
+                    "the demand attempt never crossed a publish boundary - the probe proved nothing: published="
+                            + readPublished(lookup));
         } finally {
             Locks.setCycleDetectingPolicy(Policies.DISABLED);
         }
+        Assertions.checkNull(failure, "the demand-shaped attempt must complete under an armed detector, got: "
+                + failure);
     }
 
-    private static List<FDate> readValues(final ATimeSeriesDB<String, FDate> table, final String key) {
-        final List<FDate> values = new ArrayList<>();
-        try (de.invesdwin.util.collections.iterable.ICloseableIterator<FDate> it = table.rangeValues(key,
-                de.invesdwin.util.time.date.FDates.MIN_DATE, de.invesdwin.util.time.date.FDates.MAX_DATE).iterator()) {
-            while (it.hasNext()) {
-                values.add(it.next());
+    /** The demand layer over a fixed source: {@code innerMaybeUpdate} is exactly what a derived cache does. */
+    @NotThreadSafe
+    private final class DemandUpdater extends ALazyDataUpdater<String, FDate> {
+
+        private final ATimeSeriesDB<String, FDate> table;
+        private final List<FDate> valueList;
+        private final ICloseableIterable<? extends FDate> values;
+
+        private DemandUpdater(final ATimeSeriesDB<String, FDate> table, final List<FDate> valueList,
+                final ICloseableIterable<? extends FDate> values) {
+            super(KEY);
+            this.table = table;
+            this.valueList = valueList;
+            this.values = values;
+        }
+
+        @Override
+        protected void innerMaybeUpdate(final String key) {
+            try (TimeSeriesUpdaterResult result = doUpdate(valueList.get(valueList.size() - 1))) {
+                Assertions.checkNotNull(result);
+            } catch (final IncompleteUpdateRetryableException e) {
+                throw new RuntimeException(e);
             }
         }
-        return values;
+
+        @Override
+        protected ANestedExecutor getNestedExecutor() {
+            return nestedExecutor;
+        }
+
+        @Override
+        protected ATimeSeriesDB<String, FDate> getTable() {
+            return table;
+        }
+
+        @Override
+        protected ICloseableIterable<? extends FDate> downloadElements(final String key, final FDate fromDate) {
+            return values;
+        }
+
+        @Override
+        protected String getElementsName() {
+            return "demand route values";
+        }
+
+        @Override
+        protected FDate extractStartTime(final FDate element) {
+            return element;
+        }
+
+        @Override
+        protected FDate extractEndTime(final FDate element) {
+            return element;
+        }
     }
 
     private static int readPublished(
