@@ -46,6 +46,7 @@ import de.invesdwin.util.streams.buffer.file.IMemoryMappedFile;
 import de.invesdwin.util.time.date.FDate;
 import de.invesdwin.util.time.date.FDates;
 import de.invesdwin.util.time.date.millis.FDateMillis;
+import de.invesdwin.util.time.duration.Duration;
 
 @NotThreadSafe
 public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, V> {
@@ -192,7 +193,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                 //closed while the current holder has mutated nothing yet.
                 Files.deleteQuietly(updateFinishedFile);
                 Files.deleteQuietly(updateProgressFile);
-                segmentWriteLockAcquired = segmentWriteLock.tryLock(TimeSeriesProperties.ACQUIRE_WRITE_LOCK_TIMEOUT);
+                segmentWriteLockAcquired = segmentWriteLock.tryLock(newAcquireWriteLockTimeout());
             } catch (final InterruptedException e) {
                 releaseClaim(graphKey, updateLock);
                 throw new RuntimeException(e);
@@ -658,6 +659,15 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
         }
     }
 
+    /**
+     * How long this attempt waits for the key's table write lock after claiming its progress marker. The
+     * demand layer overrides it (ALazyDataUpdater.doUpdate) with its own attempt ceiling, so the
+     * skip-if-iterators verdict keeps the latency the caller bargained for instead of inheriting the
+     * generic 1 MINUTE ceiling.
+     */
+    protected Duration newAcquireWriteLockTimeout() {
+        return TimeSeriesProperties.ACQUIRE_WRITE_LOCK_TIMEOUT;
+    }
     protected boolean shouldWriteInParallel() {
         //LZ4HC should be compressed in parallel
         return Executors.getCpuThreadPoolCount() > 1;

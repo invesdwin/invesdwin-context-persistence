@@ -35,17 +35,21 @@ import de.invesdwin.util.time.date.FDateBuilder;
  * The demand route's write-lock hold does not re-create the claim/table cycle that the reordering in
  * ATimeSeriesUpdater.update() removed.
  * <p>
- * A demand layer may reach the updater while already holding the key's table write lock
+ * A caller may reach the updater while already holding the key's table write lock: the demand frame holds it for its
+ * skip verdict and its index pass, and the segment-init route holds across the whole init
  * (ALazyDataUpdater.runUpdateAttemptUnderWriteLock; ASegmentedTimeSeriesLookupStorageCache.maybeInitSegmentSync).
+ * Since the reader-window change the demand frame releases that hold before `innerMaybeUpdate`, so this cell's
+ * synthetic hold models the shape the init route still produces - and the pairing claim below is about that shape.
  * The attempt yields that write lock at every publish boundary and re-asks it while holding its cross-process
  * claim, so this is the shape in which a claim -> table edge could still pair against a table -> claim edge.
  * Measured 2026-12-14, with the detector armed: no PotentialDeadlockException is reported, and the attempt lands
- * every value - because the demand frame still holds the write side, the re-acquire is by the current thread, and
- * Guava's CycleDetectingLockFactory records no edge for a lock the thread already holds
+ * every value - because the holder is the current thread, the re-acquire is reentrant, and Guava's
+ * CycleDetectingLockFactory records no edge for a lock the thread already holds
  * (isAcquiredByCurrentThread on a read/write lock is isWriteLockedByCurrentThread() || readHoldCount > 0).
  * <p>
- * If this cell ever reports a cycle, the reordering is no longer sufficient on its own: something has started
- * releasing the demand frame's hold (or taking a second table lock identity) inside the attempt.
+ * If this cell ever reports a cycle, the reordering is no longer sufficient on its own: something has started taking
+ * a second table lock identity inside the attempt. The window question for the demand route is pinned by
+ * LazyDataUpdaterReaderWindowTest, not here.
  */
 @NotThreadSafe
 public class TimeSeriesDemandRouteWriteLockHoldTest extends ATest {

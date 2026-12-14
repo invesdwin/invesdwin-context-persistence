@@ -381,8 +381,10 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
     }
 
     /**
-     * One update attempt: acquire the key's table write lock, run the update body, release the lock again. A failure
-     * always leaves the table unlocked, so the loop's back-off happens while readers of the key are free to land.
+     * One update attempt: take the key's table write lock with the attempt's bounded wait (that acquire IS the
+     * skip-if-iterators verdict), refresh the index under it, RELEASE it, and only then run the update body - which
+     * takes the same lock itself and yields it at every publish boundary so readers can land. A failure always
+     * leaves the table unlocked, so the loop's back-off happens while readers of the key are free.
      */
     private void runUpdateAttemptUnderWriteLock(final FDate newUpdateCheck) {
         final ILock writeLock = getTable().getTableLock(getKey()).writeLock();
@@ -400,16 +402,23 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
                 //the iterators close and the data actually lands.
                 throw newUpdateSkippedForActiveIterators();
             }
+            //The hold covers the verdict and the index pass ONLY - it must not span innerMaybeUpdate. The
+            //attempt acquires the SAME per-key lock itself (ATimeSeriesDB.key_tableLock), so holding it here makes
+            //the pass's publish-then-yield release one of two holds (2 -> 1): the lock stays owned by this thread
+            //and no reader of the key ever lands mid-attempt. Measured before this change: a single attempt
+            //publishing 400 generations refused a competing reader for its whole duration, the reader landing only
+            //once the attempt body had finished (LazyDataUpdaterReaderWindowTest, red with the hold, green with the
+            //release).
             try {
                 getTable().getLookupTableCache(getKey()).maybeUpdateIndex();
-                innerMaybeUpdate(getKey());
-                LazyDataUpdaterProperties.maybeUpdateFinished(getUpdaterId());
-                //update timestamp only at the end if successful
-                lastUpdateCheck = newUpdateCheck;
-                lastResetIndex = getTable().getLastResetIndex();
             } finally {
                 writeLock.unlock();
             }
+            innerMaybeUpdate(getKey());
+            LazyDataUpdaterProperties.maybeUpdateFinished(getUpdaterId());
+            //update timestamp only at the end if successful
+            lastUpdateCheck = newUpdateCheck;
+            lastResetIndex = getTable().getLastResetIndex();
         } finally {
             restoreOwnTableReadHolds(parkedReadHolds);
         }
@@ -433,7 +442,8 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
      * writer is not starved by readers barging past it (that is what the zero-wait probe used to do), and bounded, so
      * a table that is genuinely being iterated by another run still gets the skip verdict instead of convoying the
      * whole demand side behind it: keep it below the demand-side retry ceilings. {@code ATimeSeriesUpdater.update()}
-     * applies the same policy for its own acquisition of this lock (ACQUIRE_WRITE_LOCK_TIMEOUT).
+     * applies the same policy for its own acquisition of this lock (doUpdate overrides
+     * newAcquireWriteLockTimeout; the frame no longer holds the lock across the attempt).
      */
     protected Duration newUpdateAttemptWriteLockWait() {
         return TimeSeriesProperties.UPDATE_ATTEMPT_ACQUIRE_WRITE_LOCK_TIMEOUT;
@@ -641,6 +651,13 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
         }
         try {
             final ALoggingTimeSeriesUpdater<K, V> updater = new ALoggingTimeSeriesUpdater<K, V>(key, getTable(), log) {
+
+                @Override
+                protected Duration newAcquireWriteLockTimeout() {
+                    //the demand attempt's own ceiling: a table that is genuinely being iterated yields the skip
+                    //verdict at this latency rather than after the generic 1 MINUTE wait
+                    return newUpdateAttemptWriteLockWait();
+                }
 
                 @Override
                 protected FDate extractStartTime(final V element) {
