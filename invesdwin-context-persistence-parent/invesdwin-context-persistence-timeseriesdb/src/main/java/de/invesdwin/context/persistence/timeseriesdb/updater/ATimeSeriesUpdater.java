@@ -34,7 +34,6 @@ import de.invesdwin.util.concurrent.lock.ILock;
 import de.invesdwin.util.concurrent.graph.WaitForGraph;
 import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLock;
 import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLockRegistry;
-import de.invesdwin.util.concurrent.lock.file.NameKeyedLocks;
 import de.invesdwin.util.concurrent.lock.readwrite.IReentrantReadWriteLock;
 import de.invesdwin.util.concurrent.loop.LoopInterruptedCheck;
 import de.invesdwin.util.concurrent.reference.IMutableReference;
@@ -352,7 +351,6 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                                     + " localClaim=[" + HeartbeatFileChannelLockRegistry.isLockClaimedByThisJvm(updateLock.getFile())
                                     + ",marker=" + readLockMarker(updateLock.getFile())
                                     + ",registered=" + HeartbeatFileChannelLockRegistry.describeLocalClaim(updateLock.getFile())
-                                    + ",threadLock=" + describeThreadLock(updateLock.getFile())
                                     + ",tryLockFail=[" + updateLock.getLastTryLockFailureReason() + "]] " + WaitForGraph.describeAll());
                 }
                 if (updateFinishedFile.exists()) {
@@ -588,15 +586,6 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
         }
     }
 
-    private String describeThreadLock(final File lockFile) {
-        try {
-            final ILock nameLock = NameKeyedLocks
-                    .get(lockFile.getAbsoluteFile().toPath().toAbsolutePath().toString());
-            return String.valueOf(nameLock.getLockTrace());
-        } catch (final Throwable t2) {
-            return "<unavailable:" + t2.getMessage() + ">";
-        }
-    }
 
     private String readLockMarker(final File lockFile) {
         try {
