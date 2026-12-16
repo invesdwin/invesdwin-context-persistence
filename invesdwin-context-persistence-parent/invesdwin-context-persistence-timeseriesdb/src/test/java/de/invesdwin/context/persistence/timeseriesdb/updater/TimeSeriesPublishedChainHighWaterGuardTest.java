@@ -105,11 +105,6 @@ public class TimeSeriesPublishedChainHighWaterGuardTest extends ATest {
     }
 
     /**
-     * The other half of the invariant: a summary that is NOT the replacement of the last published file and whose byte
-     * range falls back below the published high-water is a byte space regression and stays refused, and the refusal
-     * must not move the expectation.
-     */
-    /**
      * The whole point of the delta chain: inside one attempt, every boundary-commit publish CONTINUES the chain, so it
      * writes only its own records and the base stays the attempt's first generation. The live shape this bounds is 781
      * generations per attempt on the worst production key (measured 2026-11-14 from a dev box over ssh) - if each of those
@@ -139,6 +134,11 @@ public class TimeSeriesPublishedChainHighWaterGuardTest extends ATest {
         assertPublishedBytesMatchNamedFiles(lookup, published);
     }
 
+    /**
+     * The other half of the invariant: a summary that is NOT the replacement of the last published file and whose byte
+     * range falls back below the published high-water is a byte space regression and stays refused, and the refusal
+     * must not move the expectation.
+     */
     @Test
     public void testNonReplacingByteSpaceRegressionIsStillRefused() throws Exception {
         final ATimeSeriesDB<String, FDate> table = newTable("chainHighWaterRegression");
