@@ -232,13 +232,6 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
     }
 
     /**
-     * Runs the epoch-reclaim drain on this registry's cleanup thread: one single-threaded janitor for both sweeps
-     * (obsolete versions and the attempt-local garbage of finished update attempts), with the lifecycle of the
-     * executor already handling start-on-demand and shutdown-on-idle. Not routed through the version cleanup's marker
-     * file throttle - that gate is {@link AtomicNioFileChannelContext#TMP_CLEANUP_INTERVAL} (a day), while the epoch
-     * retention this sweep obeys is an hour.
-     */
-    /**
      * Whether some OTHER process currently holds a lease on this hash key's {@code version} directory. The key form
      * is exactly what newRegistryKey() writes into a heartbeat file, so the two sides cannot drift.
      * <p>
@@ -308,15 +301,6 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
     }
 
     /**
-     * Whether a heartbeat file was refreshed recently enough to mean its writer is still alive.
-     * <p>
-     * touchOrRewriteHeartbeat() re-touches the file every HEARTBEAT_INTERVAL even when the lease set did not change,
-     * and a JVM that ends up holding no lease deletes its file outright, so a file older than HEARTBEAT_TIMEOUT
-     * belongs to a process that died. Nothing reaps those files, so every reader of a heartbeats directory has to
-     * ignore them - both this registry's eager check and the version sweep's active-lease set - or a crash pins the
-     * versions that process claimed forever.
-     */
-    /**
      * Only a published heartbeat file counts: an upload stages a temp next to the final name, and a temp is not
      * evidence of a lease - the state it names is either already published or about to be.
      */
@@ -325,11 +309,27 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
                 && file.getFileName().toString().endsWith(HeartbeatFileChannelLockRegistry.HEARTBEAT_EXTENSION);
     }
 
+    /**
+     * Whether a heartbeat file was refreshed recently enough to mean its writer is still alive.
+     * <p>
+     * touchOrRewriteHeartbeat() re-touches the file every HEARTBEAT_INTERVAL even when the lease set did not change,
+     * and a JVM that ends up holding no lease deletes its file outright, so a file older than HEARTBEAT_TIMEOUT
+     * belongs to a process that died. Nothing reaps those files, so every reader of a heartbeats directory has to
+     * ignore them - both this registry's eager check and the version sweep's active-lease set - or a crash pins the
+     * versions that process claimed forever.
+     */
     public static boolean isHeartbeatLive(final File heartbeatFile) {
         return heartbeatFile.lastModified() > FDateMillis.nowMillis()
                 - HeartbeatFileChannelLockRegistry.HEARTBEAT_TIMEOUT.millisValue();
     }
 
+    /**
+     * Runs the epoch-reclaim drain on this registry's cleanup thread: one single-threaded janitor for both sweeps
+     * (obsolete versions and the attempt-local garbage of finished update attempts), with the lifecycle of the
+     * executor already handling start-on-demand and shutdown-on-idle. Not routed through the version cleanup's marker
+     * file throttle - that gate is {@link AtomicNioFileChannelContext#TMP_CLEANUP_INTERVAL} (a day), while the epoch
+     * retention this sweep obeys is an hour.
+     */
     public static void requestEpochReclaim() {
         if (EPOCH_RECLAIM_SCHEDULED.compareAndSet(false, true)) {
             //submitting under the lifecycle monitor is what makes the old "executor went away between the start
@@ -683,15 +683,13 @@ public final class TimeSeriesDirectoryHashKeyVersionLeaseRegistry {
             return true;
         }
 
-        /**
+    /**
          * Staged temp plus rename, so a concurrent reader sees either the whole previous set of leases or the whole
          * new one - never a truncated file. For the truncate-in-place form the measurement is in util's
          * Files.moveAtomic javadoc: 15,913 of 29,587 observations found the name missing with a plain replace move,
          * 0 with this one.
-         */
-        /**
          * @return whether the file now holds {@code content} - published, or already identical.
-         */
+     */
         private boolean publishHeartbeat(final String content) {
             String existing = null;
             try {
