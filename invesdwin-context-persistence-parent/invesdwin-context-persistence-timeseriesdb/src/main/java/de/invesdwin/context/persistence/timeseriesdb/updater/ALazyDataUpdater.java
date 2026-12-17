@@ -219,6 +219,13 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
     /**
      * The waiting half of a demand: update lock, task hand-over and the join - everything that must not run while the
      * demanding thread still occupies the read side of the table it is waiting for.
+     *
+     * The willing-to-wait join onto another context's update round: it stays a join (this tier intends to wait, and it
+     * is reached only where the caller chose that mode - see shouldSkipUpdateOnCurrentThreadIfAlreadyRunning), but it
+     * is now bounded. Extracted with the ceiling as a parameter so the branch can be pinned by a test without waiting
+     * out the shipped watchdog.
+     *
+     * @return false when the lock is still held elsewhere past the ceiling
      */
     private boolean maybeUpdateWaiting(final FDate newUpdateCheck, final boolean force, final String graphKey) {
         //Deadlock avoidance: never add a wait edge that closes a wait-for cycle inside this JVM (the permanent precalculated livelock formed exactly like that). If the target update's progress transitively depends on a lock, pin, or task held by this very thread, abort this attempt retryably; later attempts run once the chain has unwound
@@ -533,10 +540,6 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
     }
 
     /**
-     * Caller-side cycle handling: in-tree cycles adopt the consistent pinned state (skip update this attempt),
-     * foreign cycles are refused retryably. Returns true when the caller must not proceed with the update wait.
-     */
-    /**
      * Re-entrant demand for a key THIS very task is already rebuilding: joining its own future or adopting its
      * pass state would deadlock or read unpublished partial values - skip the update for this demand; the values
      * arrive with the in-flight pass (and the forced re-epoch sentinel covers reset passes), so this is a
@@ -611,14 +614,6 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
     }
 
     /**
-     * The willing-to-wait join onto another context's update round: it stays a join (this tier intends to wait, and it
-     * is reached only where the caller chose that mode - see shouldSkipUpdateOnCurrentThreadIfAlreadyRunning), but it
-     * is now bounded. Extracted with the ceiling as a parameter so the branch can be pinned by a test without waiting
-     * out the shipped watchdog.
-     *
-     * @return false when the lock is still held elsewhere past the ceiling
-     */
-    /**
      * The join arm's acquire: a plain blocking acquire, for a caller that came specifically to wait for an in-flight
      * update. Bounded by progress rather than by a ceiling - see the call site in maybeUpdateWaiting.
      */
@@ -658,6 +653,10 @@ public abstract class ALazyDataUpdater<K, V> implements ILazyDataUpdater<K, V> {
                 cause);
     }
 
+    /**
+     * Caller-side cycle handling: in-tree cycles adopt the consistent pinned state (skip update this attempt),
+     * foreign cycles are refused retryably. Returns true when the caller must not proceed with the update wait.
+     */
     protected boolean shouldSkipUpdateOnCurrentThreadIfAlreadyRunning() {
         return isSkipUpdateOnCurrentThreadIfAlreadyRunning();
     }

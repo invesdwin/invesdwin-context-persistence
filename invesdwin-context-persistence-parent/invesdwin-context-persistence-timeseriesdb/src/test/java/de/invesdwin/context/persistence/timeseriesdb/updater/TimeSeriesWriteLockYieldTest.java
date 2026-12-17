@@ -460,6 +460,9 @@ public class TimeSeriesWriteLockYieldTest extends ATest {
         return summaries;
     }
 
+    /**
+     * java.nio is spelled out because this file imports the invesdwin {@link Files} helper for the store directories.
+     */
     private static List<FDate> readValues(final ATimeSeriesDB<String, FDate> table, final String key) {
         final List<FDate> values = new ArrayList<>();
         try (ICloseableIterator<FDate> it = table.rangeValues(key, FDates.MIN_DATE, FDates.MAX_DATE).iterator()) {
@@ -468,9 +471,6 @@ public class TimeSeriesWriteLockYieldTest extends ATest {
         return values;
     }
 
-    /**
-     * java.nio is spelled out because this file imports the invesdwin {@link Files} helper for the store directories.
-     */
     /**
      * The demand route holds the key's table write lock TWICE - the frame in
      * {@code ALazyDataUpdater.runUpdateAttemptUnderWriteLock} plus this attempt's own re-acquire of the same object -

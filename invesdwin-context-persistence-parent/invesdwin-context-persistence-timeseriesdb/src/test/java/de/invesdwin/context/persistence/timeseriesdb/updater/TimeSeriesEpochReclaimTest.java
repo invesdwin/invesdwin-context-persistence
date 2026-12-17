@@ -711,6 +711,10 @@ public class TimeSeriesEpochReclaimTest extends ATest {
      * The lookup table's constructor used to delete an older generation as a side effect of reading the directory, on
      * the read path of every cache miss, while another live instance might still resolve that very file. Construction
      * now reads, and the reclaim owns deletion.
+     * A generation can be reclaimed while an instance that resolved it is still alive - the reclaim runs on the
+     * version-cleanup thread, and on shared storage another process's reclaim can outrun this one. Re-resolving the
+     * newest generation present is the recovery; the empty chain this used to answer with reads as an empty store, and
+     * the trading derived-store guards take that as licence to delete and rebuild the key.
      */
     @Test
     public void testTableConstructionPrunesNothing() throws Exception {
@@ -746,12 +750,6 @@ public class TimeSeriesEpochReclaimTest extends ATest {
                 .hasSize(before.size());
     }
 
-    /**
-     * A generation can be reclaimed while an instance that resolved it is still alive - the reclaim runs on the
-     * version-cleanup thread, and on shared storage another process's reclaim can outrun this one. Re-resolving the
-     * newest generation present is the recovery; the empty chain this used to answer with reads as an empty store, and
-     * the trading derived-store guards take that as licence to delete and rebuild the key.
-     */
     /**
      * A delta chain has exactly one full snapshot - its base - so the sweep must never prune it, and a store whose base
      * generation is gone must not be answered with the deltas that survive it. Those two are the same invariant seen
@@ -874,10 +872,6 @@ public class TimeSeriesEpochReclaimTest extends ATest {
     }
 
     /**
-     * Moves the mtimes of every generation of the directory back in time, which is what the in-flight bound and the
-     * keep decision read.
-     */
-    /**
      * Settles the sweep that the test's own successful attempts submitted to the version-cleanup thread. Planting or
      * ageing state while one of those is still queued races it: the queued pass reads the marker the REAL attempt wrote
      * (its updateStart is 'now'), so an attempt id planted before that start is garbage to it and the planted files are
@@ -888,6 +882,10 @@ public class TimeSeriesEpochReclaimTest extends ATest {
         Assertions.assertThat(TimeSeriesEpochReclaim.getPendingObsoleteEpochsReclaimCount()).isZero();
     }
 
+    /**
+     * Moves the mtimes of every generation of the directory back in time, which is what the in-flight bound and the
+     * keep decision read.
+     */
     private static void ageGenerations(final File dataDirectory, final long ageMillis) {
         final long agedMillis = FDateMillis.nowMillis() - ageMillis;
         for (final File generation : findGenerations(dataDirectory)) {
