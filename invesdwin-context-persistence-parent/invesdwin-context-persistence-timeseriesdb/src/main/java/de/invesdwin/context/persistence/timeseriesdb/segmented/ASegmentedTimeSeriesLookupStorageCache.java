@@ -1769,7 +1769,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                  * not happen here is BUILDING it: this loop runs on the one-thread LOAD_INDEX pool (:103-104), and the
                  * thread that probes index availability is often inside a live-cache update round holding that
                  * cache's write lock, so an eager download of every earlier segment turns into a multi-minute wait for
-                 * everyone else. Measured 2026-12-13 00:42 on ptstaging (harvest/jstack-cold-396901-1.txt): the pool
+                 * everyone else. Measured 2026-12-13 00:42 on the feed box (jstack harvest record): the pool
                  * thread was RUNNABLE here owning the store per-segment write lock 0x00000002177d1a00, while "main"
                  * sat in parking-to-wait-for on that same lock from getSegmentStatusWithReadLock(:742) via
                  * maybeInitSegmentSync(:479), itself already holding two other segment locks and
