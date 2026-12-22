@@ -1,7 +1,6 @@
 package de.invesdwin.context.persistence.timeseriesdb.buffer;
 
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.function.Function;
 
 import javax.annotation.concurrent.NotThreadSafe;
@@ -124,7 +123,7 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         V latestValue = null;
         int curIndex = -1;
         try (ICloseableIterator<V> it = iterator()) {
-            while (true) {
+            while (it.hasNext()) {
                 final V newValue = it.next();
                 curIndex++;
                 final FDate newValueTime = extractEndTime.apply(newValue);
@@ -135,8 +134,6 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
                     latestValue = newValue;
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         if (latestValue != null) {
             latestValueByIndex = latestValue;
@@ -151,7 +148,7 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         V firstValue = null;
         int curIndex = -1;
         try (ICloseableIterator<V> it = iterator()) {
-            while (true) {
+            while (it.hasNext()) {
                 final V newValue = it.next();
                 curIndex++;
                 if (firstValue == null) {
@@ -165,8 +162,6 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
                     latestValue = newValue;
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
 
         if (latestValue != null) {
@@ -187,7 +182,7 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         int curIndex = -1;
         V latestValue = null;
         try (ICloseableIterator<V> it = iterator()) {
-            while (true) {
+            while (it.hasNext()) {
                 final V newValue = it.next();
                 curIndex++;
                 final FDate newValueTime = extractEndTime.apply(newValue);
@@ -198,8 +193,6 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
                     latestValue = newValue;
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         if (latestValue != null) {
             latestValueByIndex = latestValue;
@@ -215,7 +208,7 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         V latestValue = null;
         V firstValue = null;
         try (ICloseableIterator<V> it = iterator()) {
-            while (true) {
+            while (it.hasNext()) {
                 final V newValue = it.next();
                 if (!hasFirst) {
                     firstValue = newValue;
@@ -230,8 +223,6 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
                     latestValue = newValue;
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
 
         if (latestValue != null) {
@@ -250,7 +241,7 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
     public int size(final Function<V, FDate> extractEndTime, final FDate from, final FDate to) {
         int size = 0;
         try (ICloseableIterator<V> it = iterator()) {
-            while (true) {
+            while (it.hasNext()) {
                 final V newValue = it.next();
                 final FDate newValueTime = extractEndTime.apply(newValue);
                 if (newValueTime.isBeforeNotNullSafe(from)) {
@@ -261,8 +252,6 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
                     size++;
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         return size;
     }
@@ -278,7 +267,7 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         V latestValue = null;
         try (ICloseableIterator<V> it = iterator()) {
             int curIndex = -1;
-            while (true) {
+            while (it.hasNext()) {
                 final V newValue = it.next();
                 curIndex++;
                 if (curIndex == index) {
@@ -286,9 +275,6 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
                     break;
                 }
             }
-        } catch (final NoSuchElementException e) {
-            // End reached before index -> Out of bounds
-            return null;
         }
         if (latestValue != null) {
             latestValueByIndex = latestValue;
@@ -309,7 +295,7 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         V latestValue = null;
         V lastValueSeen = null;
         try (ICloseableIterator<V> it = iterator()) {
-            while (true) {
+            while (it.hasNext()) {
                 final V newValue = it.next();
                 lastValueSeen = newValue;
                 curIndex++;
@@ -318,8 +304,6 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
                     break;
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
 
         if (latestValue != null) {

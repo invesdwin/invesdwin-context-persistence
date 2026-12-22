@@ -143,8 +143,9 @@ public final class TimeSeriesEpochReclaim {
             if (directoryFiles == null) {
                 return;
             }
-            final List<File> generationFiles = new ArrayList<>();
-            final Set<String> existingNames = ILockCollectionFactory.getInstance(false).newLinkedSet();
+            final List<File> generationFiles = new ArrayList<>(directoryFiles.length);
+            final Set<String> existingNames = ILockCollectionFactory.getInstance(false)
+                    .newLinkedSet(directoryFiles.length);
             for (final File directoryFile : directoryFiles) {
                 existingNames.add(directoryFile.getName());
                 if (AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(directoryFile.getName())) {
@@ -260,9 +261,11 @@ public final class TimeSeriesEpochReclaim {
                         pending.getHashKey());
                 return;
             }
-            final Set<String> existingNames = ILockCollectionFactory.getInstance(true).newLinkedSet();
-            final List<File> generationFiles = new ArrayList<>();
-            final Map<String, List<File>> filesByAttemptId = ILockCollectionFactory.getInstance(false).newLinkedMap();
+            final Set<String> existingNames = ILockCollectionFactory.getInstance(true)
+                    .newLinkedSet(directoryFiles.length);
+            final List<File> generationFiles = new ArrayList<>(directoryFiles.length);
+            final Map<String, List<File>> filesByAttemptId = ILockCollectionFactory.getInstance(false)
+                    .newLinkedMap(directoryFiles.length);
             for (final File directoryFile : directoryFiles) {
                 final String name = directoryFile.getName();
                 existingNames.add(name);
