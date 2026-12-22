@@ -375,7 +375,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
         WaitForGraph.beginWait(graphKey);
         try {
             while (true) {
-                if (HeartbeatFileChannelLockRegistry.isLockClaimedByThisJvm(updateLock.getFile())
+                if (isLockClaimedByThisJvm(updateLock.getFile())
                         && !HeartbeatFileChannelLockRegistry.hasLiveLocalInstance(updateLock.getFile())) {
                     //same-JVM claim without a live registered instance: an orphaned result is stuck in the
                     //finalizer queue (a quiet heap delays it indefinitely) - nudge it so the NEXT tryLock
@@ -420,7 +420,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                                     + " pin of table [" + table.getName() + "] and key [" + key
                                     + "] would close a wait-for cycle inside this JVM - aborting this update attempt"
                                     + " retryably: " + WaitForGraph.describeCycle(graphKey)
-                                    + " localClaim=[" + HeartbeatFileChannelLockRegistry.isLockClaimedByThisJvm(updateLock.getFile())
+                                    + " localClaim=[" + isLockClaimedByThisJvm(updateLock.getFile())
                                     + ",marker=" + readLockMarker(updateLock.getFile())
                                     + ",registered=" + HeartbeatFileChannelLockRegistry.describeLocalClaim(updateLock.getFile())
                                     + ",tryLockFail=[" + updateLock.getLastTryLockFailureReason() + "]] " + WaitForGraph.describeAll());
@@ -444,7 +444,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                         } finally {
                             updateLock.close();
                         }
-                    } else if (HeartbeatFileChannelLockRegistry.isLockClaimedByThisJvm(updateLock.getFile())
+                    } else if (isLockClaimedByThisJvm(updateLock.getFile())
                             && !HeartbeatFileChannelLockRegistry.hasLiveLocalInstance(updateLock.getFile())) {
                         //same-JVM claim with no live registered instance: an orphaned result awaiting finalization.
                         //Nudge the phantom through once per key/minute (quiet heaps delay finalization for ages,
@@ -456,7 +456,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                             System.gc();
                             System.runFinalization();
                         }
-                    } else if (HeartbeatFileChannelLockRegistry.isLockClaimedByThisJvm(updateLock.getFile())) {
+                    } else if (isLockClaimedByThisJvm(updateLock.getFile())) {
                         /*
                          * The beating update lock is claimed by a still-open HeartbeatFileChannelLock instance of this
                          * very JVM whose holder is not part of a cycle this thread can see (e.g. a long legitimate
@@ -658,6 +658,20 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
         }
     }
 
+
+    /**
+     * A claim file deleted by its releasing holder between this wait's poll iterations is a normal absent state, not a
+     * failure: util's {@code Files.readFileToStringNoThrow} rethrows the IOException despite its name, so the direct
+     * call used to abort adoption when the child finished and removed the claim. Absent or unreadable means "not
+     * claimed by this JVM"; a real same-JVM claim is still visible while its file exists.
+     */
+    private static boolean isLockClaimedByThisJvm(final File updateLockFile) {
+        try {
+            return HeartbeatFileChannelLockRegistry.isLockClaimedByThisJvm(updateLockFile);
+        } catch (final RuntimeException e) {
+            return false;
+        }
+    }
 
     private String readLockMarker(final File lockFile) {
         try {
