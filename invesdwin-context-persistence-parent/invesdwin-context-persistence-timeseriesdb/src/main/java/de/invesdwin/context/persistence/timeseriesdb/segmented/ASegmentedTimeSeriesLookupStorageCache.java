@@ -5,7 +5,6 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -1040,7 +1039,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 directoryHashKey, retiredVersion);
         int declined = 0;
         try (ICloseableIterator<TimeRange> iterator = segmentStatusTable.rangeKeys()) {
-            while (true) {
+            while (iterator.hasNext()) {
                 final TimeRange rangeKey = iterator.next();
                 if (!foreignLease) {
                     final SegmentedKey<K> segmentedKey = new SegmentedKey<>(key, rangeKey);
@@ -1065,8 +1064,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 }
                 segmentStatusTable.delete(rangeKey);
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         if (declined > 0) {
             log.warn("Retiring version [%s] of table [%s]: [%s] segment write locks were refused, so that many data"
@@ -1292,7 +1289,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     private IndexedSegmentedKey<K> newLatestSegmentedKeyFromIndex(final long index) {
         long precedingValueCount = 0;
         try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
-            while (true) {
+            while (rangeValues.hasNext()) {
                 final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
                 final SegmentStatus status = row.getValue();
                 if (status == SegmentStatus.COMPLETE) {
@@ -1306,8 +1303,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                     }
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         return null;
     }
@@ -1759,7 +1754,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         final ISegmentFinder segmentFinder = getSegmentFinder(key);
         try (ICloseableIterator<TimeRange> segments = getSegments(segmentFinder, segmentFinder.getDay(adjFrom),
                 segmentFinder.getDay(adjTo), lastAvailableSegmentTo).iterator()) {
-            while (true) {
+            while (segments.hasNext()) {
                 final TimeRange value = segments.next();
                 if (value.equals(beforeSegmentedKey.getSegment())) {
                     break;
@@ -1792,8 +1787,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 }
                 precedingValueCount += segmentedTable.getLookupTableCache(segmentedKey).size();
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         return precedingValueCount;
     }
@@ -1803,7 +1796,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         if (cachedSizeCopy == -1L) {
             long size = 0;
             try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
-                while (true) {
+                while (rangeValues.hasNext()) {
                     final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
                     final SegmentStatus status = row.getValue();
                     if (status == SegmentStatus.COMPLETE) {
@@ -1811,8 +1804,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                         size += segmentedTable.getLookupTableCache(segmentedKey).size();
                     }
                 }
-            } catch (final NoSuchElementException e) {
-                //end reached
             }
             cachedSizeCopy = size;
             cachedSize = cachedSizeCopy;
@@ -1853,7 +1844,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         long size = 0L;
         try (ICloseableIterator<TimeRange> segments = getSegments(segmentFinder, segmentFinder.getDay(adjFrom),
                 segmentFinder.getDay(adjTo), lastAvailableSegmentTo).iterator()) {
-            while (true) {
+            while (segments.hasNext()) {
                 final TimeRange rangeKey = segments.next();
                 final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, rangeKey);
                 maybeInitSegment(segmentedKey);
@@ -1863,8 +1854,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                     size += segmentedTable.getLookupTableCache(segmentedKey).size(segmentAdjFrom, segmentAdjTo);
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         return size;
     }
@@ -1914,7 +1903,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         }
         boolean empty = true;
         try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> iterator = segmentStatusTable.range()) {
-            while (true) {
+            while (iterator.hasNext()) {
                 final Entry<TimeRange, SegmentStatus> row = iterator.next();
                 final SegmentStatus status = row.getValue();
                 if (status == SegmentStatus.COMPLETE) {
@@ -1930,8 +1919,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 }
                 empty = false;
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         if (empty) {
             //no COMPLETE segment at all: this key was never built, which is a different act for a recovery than a key

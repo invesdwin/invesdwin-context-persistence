@@ -121,7 +121,8 @@ public class MySqlLoadDataInfile<E> implements IBulkInsertEntities<E> {
             //      set valore=cast(@valore as signed);
             sb.append(" set ");
             boolean firstBooleanColumn = true;
-            for (final String booleanColumn : booleanColumns) {
+            for (int elementIndex = 0; elementIndex < booleanColumns.size(); elementIndex++) {
+                final String booleanColumn = booleanColumns.get(elementIndex);
                 if (!firstBooleanColumn) {
                     sb.append(",");
                 }
@@ -182,7 +183,8 @@ public class MySqlLoadDataInfile<E> implements IBulkInsertEntities<E> {
     private void stage(final E entity) {
         final StringBuilder sb = new StringBuilder();
         boolean first = true;
-        for (final String javaColumnName : javaColumnNames) {
+        for (int elementIndex = 0; elementIndex < javaColumnNames.size(); elementIndex++) {
+            final String javaColumnName = javaColumnNames.get(elementIndex);
             if (skipColumn(javaColumnName)) {
                 continue;
             }
