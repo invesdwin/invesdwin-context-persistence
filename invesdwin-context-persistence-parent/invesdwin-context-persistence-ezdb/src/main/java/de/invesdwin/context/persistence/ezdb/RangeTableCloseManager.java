@@ -79,7 +79,8 @@ public final class RangeTableCloseManager {
                 cachesCopy.add(registeredCache);
             }
         }
-        for (final Table<?, ?> cache : cachesCopy) {
+        for (int elementIndex = 0; elementIndex < cachesCopy.size(); elementIndex++) {
+            final Table<?, ?> cache = cachesCopy.get(elementIndex);
             cache.close();
         }
     }

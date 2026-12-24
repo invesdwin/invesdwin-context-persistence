@@ -67,7 +67,8 @@ public class JPABatchInsert<E> implements IBulkInsertEntities<E> {
     @Transactional
     private int internalPersist() {
         int i = 0;
-        for (final E entity : staged) {
+        for (int elementIndex = 0; elementIndex < staged.size(); elementIndex++) {
+            final E entity = staged.get(elementIndex);
             delegate.save(entity);
             if (i++ % connectionBatchSize == 0) {
                 em.flush();

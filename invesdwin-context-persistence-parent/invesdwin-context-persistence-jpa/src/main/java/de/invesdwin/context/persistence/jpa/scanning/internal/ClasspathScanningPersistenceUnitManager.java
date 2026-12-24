@@ -172,12 +172,7 @@ public final class ClasspathScanningPersistenceUnitManager extends MergingPersis
                 final Set<Class<?>> entityClasses = PersistenceProperties.getPersistenceUnitContext(persistenceUnitName)
                         .getEntityClasses();
                 if (entityClasses.size() > 0) {
-                    String entitesSingularPlural = "entit";
-                    if (entityClasses.size() != 1) {
-                        entitesSingularPlural += "ies";
-                    } else {
-                        entitesSingularPlural += "y";
-                    }
+                    final String entitesSingularPlural = entityClasses.size() != 1 ? "entities" : "entity";
 
                     final Set<String> entityNames = ILockCollectionFactory.getInstance(false).newSet();
                     for (final Class<?> entityClass : entityClasses) {
