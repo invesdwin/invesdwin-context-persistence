@@ -67,7 +67,7 @@ public class TimeSeriesDirectoryHashKey implements ITimeSeriesDirectoryHashKey {
                 }
             }
         }
-        return directoryHashKeyShared;
+        return directoryHashKeyPerNode;
     }
 
     @Override

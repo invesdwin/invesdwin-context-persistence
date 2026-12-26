@@ -247,14 +247,16 @@ public class SwitchingLiveSegment<K, V> implements ILiveSegment<K, V> {
         for (int i = 0; i < latestValueProviders.size(); i++) {
             final ILiveSegment<K, V> latestValueProvider = latestValueProviders.get(i);
             final V newValue = latestValueProvider.getLatestValue(date);
-            final FDate newValueEndTime = historicalSegmentTable.extractEndTime(newValue);
-            if (newValueEndTime.isBeforeOrEqualToNotNullSafe(date)) {
-                /*
-                 * even if we got the first value in this segment and it is after the desired key we just continue to
-                 * the beginning to search for an earlier value until we reach the overall firstValue
-                 */
-                latestValue = newValue;
-                break;
+            if (newValue != null) {
+                final FDate newValueEndTime = historicalSegmentTable.extractEndTime(newValue);
+                if (newValueEndTime.isBeforeOrEqualToNotNullSafe(date)) {
+                    /*
+                     * even if we got the first value in this segment and it is after the desired key we just continue to
+                     * the beginning to search for an earlier value until we reach the overall firstValue
+                     */
+                    latestValue = newValue;
+                    break;
+                }
             }
         }
         if (latestValue == null) {
@@ -304,8 +306,8 @@ public class SwitchingLiveSegment<K, V> implements ILiveSegment<K, V> {
     @Override
     public long getLatestValueIndex(final FDate date) {
         if (!lastValue.isEmpty() && (date == null || date.isAfterOrEqualToNotNullSafe(lastValueKey))) {
-            //we always return the last last value
-            return size();
+            //we always return the last last value index
+            return size() - 1L;
         }
         if (!firstValue.isEmpty() && date != null && date.isBeforeOrEqualToNotNullSafe(firstValueKey)) {
             //we always return the first first value
@@ -317,21 +319,26 @@ public class SwitchingLiveSegment<K, V> implements ILiveSegment<K, V> {
             return inProgress.getLatestValueIndex(date) + persistent.size();
         }
         long latestValueIndex = -1L;
-        long precedingValueCount = 0L;
-        for (int i = latestValueProviders.size() - 1; i >= 0; i--) {
+        final long persistentSize = persistent.size();
+        for (int i = 0; i < latestValueProviders.size(); i++) {
             final ILiveSegment<K, V> latestValueProvider = latestValueProviders.get(i);
             final long newValueIndex = latestValueProvider.getLatestValueIndex(date);
-            final V newValue = latestValueProvider.getLatestValue(latestValueIndex);
+            if (newValueIndex == -1L) {
+                continue;
+            }
+            final V newValue = latestValueProvider.getLatestValue(newValueIndex);
+            if (newValue == null) {
+                continue;
+            }
             final FDate newValueTime = historicalSegmentTable.extractEndTime(newValue);
             if (newValueTime.isBeforeOrEqualToNotNullSafe(date)) {
                 /*
                  * even if we got the first value in this segment and it is after the desired key we just continue to
                  * the beginning to search for an earlier value until we reach the overall firstValue
                  */
-                latestValueIndex = newValueIndex + precedingValueCount;
+                latestValueIndex = (latestValueProvider == inProgress ? persistentSize : 0L) + newValueIndex;
                 break;
             }
-            precedingValueCount += latestValueProvider.size();
         }
         if (latestValueIndex == -1L && getFirstValue() != null) {
             return 0L;

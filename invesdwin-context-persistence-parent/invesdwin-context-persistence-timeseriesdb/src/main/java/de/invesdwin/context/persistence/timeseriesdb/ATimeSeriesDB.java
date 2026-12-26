@@ -248,12 +248,13 @@ public abstract class ATimeSeriesDB<K, V> implements ITimeSeriesDBInternals<K, V
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final TimeSeriesLookupStorageCache<K, V> lookupTableCache = getLookupTableCache(key);
             if (date == null || date.isAfterOrEqualToNotNullSafe(FDates.MAX_DATE)) {
-                return getLookupTableCache(key).getLastValue();
+                return lookupTableCache.getLastValue();
             } else if (date.isBeforeOrEqualToNotNullSafe(FDates.MIN_DATE)) {
-                return getLookupTableCache(key).getFirstValue();
+                return lookupTableCache.getFirstValue();
             } else {
-                return getLookupTableCache(key).getLatestValue(date);
+                return lookupTableCache.getLatestValue(date);
             }
         } finally {
             readLock.unlock();
@@ -275,16 +276,17 @@ public abstract class ATimeSeriesDB<K, V> implements ITimeSeriesDBInternals<K, V
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final TimeSeriesLookupStorageCache<K, V> lookupTableCache = getLookupTableCache(key);
             if (date == null || date.isAfterOrEqualToNotNullSafe(FDates.MAX_DATE)) {
-                return getLookupTableCache(key).size() - 1;
+                return lookupTableCache.size() - 1;
             } else if (date.isBeforeOrEqualToNotNullSafe(FDates.MIN_DATE)) {
-                if (getLookupTableCache(key).size() == 0) {
+                if (lookupTableCache.size() == 0) {
                     return -1L;
                 } else {
                     return 0L;
                 }
             } else {
-                return getLookupTableCache(key).getLatestValueIndex(date);
+                return lookupTableCache.getLatestValueIndex(date);
             }
         } finally {
             readLock.unlock();
@@ -346,12 +348,13 @@ public abstract class ATimeSeriesDB<K, V> implements ITimeSeriesDBInternals<K, V
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final TimeSeriesLookupStorageCache<K, V> lookupTableCache = getLookupTableCache(key);
             if (date == null) {
                 return null;
             } else if (date.isBeforeOrEqualToNotNullSafe(FDates.MIN_DATE)) {
-                return getLookupTableCache(key).getFirstValue();
+                return lookupTableCache.getFirstValue();
             } else {
-                return getLookupTableCache(key).getPreviousValue(date, shiftBackUnits);
+                return lookupTableCache.getPreviousValue(date, shiftBackUnits);
             }
         } finally {
             readLock.unlock();
@@ -390,10 +393,11 @@ public abstract class ATimeSeriesDB<K, V> implements ITimeSeriesDBInternals<K, V
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final TimeSeriesLookupStorageCache<K, V> lookupTableCache = getLookupTableCache(key);
             if (date == null || date.isAfterOrEqualToNotNullSafe(FDates.MAX_DATE)) {
-                return getLookupTableCache(key).getLastValue();
+                return lookupTableCache.getLastValue();
             } else {
-                return getLookupTableCache(key).getNextValue(date, shiftForwardUnits);
+                return lookupTableCache.getNextValue(date, shiftForwardUnits);
             }
         } finally {
             readLock.unlock();

@@ -410,6 +410,10 @@ The store is safe to open from multiple processes sharing one base directory:
 
 In order to share data between processes and properly coordinate handling of updates have a look at [Synchronous Channels](https://github.com/invesdwin/invesdwin-context-integration/blob/master/README.md#synchronous-channels). They can also provide a way to create manageable and composable data pipelines between threads, processes and networks. The idea is to build high level services around this storage instead of exposing the data storage itself as a service. This way performance can be maximized based on business requirements instead of protocol requirements.
 
+### TimeseriesDB query lookup optimizations
+
+Query lookup paths now hoist repeated table-cache retrieval in the base and segmented/live wrappers, cache the resolved value together with index lookups, defer result-source materialization until a cache miss, group FileBufferCache invalidation by hash key instead of scanning global caches, skip availability-bound callbacks for complete segments, consult newest live values first with explicit offsets, and return empty/null rather than dereferencing missing bounds on empty segmented stores. Details, deliberately retained contracts and regression coverage are in [query-lookup-optimizations.md](invesdwin-context-persistence-parent/invesdwin-context-persistence-timeseriesdb/doc/query-lookup-optimizations.md).
+
 ## Support
 
 If you need further assistance or have some ideas for improvements and don't want to create an issue here on github, feel free to start a discussion in our [invesdwin-platform](https://groups.google.com/forum/#!forum/invesdwin-platform) mailing list.

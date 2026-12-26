@@ -309,12 +309,13 @@ public abstract class ASegmentedTimeSeriesDB<K, V> implements ISegmentedTimeSeri
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final ASegmentedTimeSeriesLookupStorageCache<K, V> lookupTableCache = getSegmentedLookupTableCache(key);
             if (date == null || date.isAfterOrEqualToNotNullSafe(FDates.MAX_DATE)) {
-                return getSegmentedLookupTableCache(key).getLastValue();
+                return lookupTableCache.getLastValue();
             } else if (date.isBeforeOrEqualToNotNullSafe(FDates.MIN_DATE)) {
-                return getSegmentedLookupTableCache(key).getFirstValue();
+                return lookupTableCache.getFirstValue();
             } else {
-                return getSegmentedLookupTableCache(key).getLatestValue(date);
+                return lookupTableCache.getLatestValue(date);
             }
         } finally {
             readLock.unlock();
@@ -364,16 +365,17 @@ public abstract class ASegmentedTimeSeriesDB<K, V> implements ISegmentedTimeSeri
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final ASegmentedTimeSeriesLookupStorageCache<K, V> lookupTableCache = getSegmentedLookupTableCache(key);
             if (date == null || date.isAfterOrEqualToNotNullSafe(FDates.MAX_DATE)) {
-                return getSegmentedLookupTableCache(key).size() - 1;
+                return lookupTableCache.size() - 1;
             } else if (date.isBeforeOrEqualToNotNullSafe(FDates.MIN_DATE)) {
-                if (getSegmentedLookupTableCache(key).size() == 0) {
+                if (lookupTableCache.size() == 0) {
                     return -1L;
                 } else {
                     return 0L;
                 }
             } else {
-                return getSegmentedLookupTableCache(key).getLatestValueIndex(date);
+                return lookupTableCache.getLatestValueIndex(date);
             }
         } finally {
             readLock.unlock();
@@ -417,12 +419,13 @@ public abstract class ASegmentedTimeSeriesDB<K, V> implements ISegmentedTimeSeri
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final ASegmentedTimeSeriesLookupStorageCache<K, V> lookupTableCache = getSegmentedLookupTableCache(key);
             if (date == null) {
                 return null;
             } else if (date.isBeforeOrEqualToNotNullSafe(FDates.MIN_DATE)) {
-                return getSegmentedLookupTableCache(key).getFirstValue();
+                return lookupTableCache.getFirstValue();
             } else {
-                return getSegmentedLookupTableCache(key).getPreviousValue(date, shiftBackUnits);
+                return lookupTableCache.getPreviousValue(date, shiftBackUnits);
             }
         } finally {
             readLock.unlock();
@@ -444,10 +447,11 @@ public abstract class ASegmentedTimeSeriesDB<K, V> implements ISegmentedTimeSeri
         final ILock readLock = getTableLock(key).readLock();
         readLock.lock();
         try {
+            final ASegmentedTimeSeriesLookupStorageCache<K, V> lookupTableCache = getSegmentedLookupTableCache(key);
             if (date == null || date.isAfterOrEqualToNotNullSafe(FDates.MAX_DATE)) {
-                return getSegmentedLookupTableCache(key).getLastValue();
+                return lookupTableCache.getLastValue();
             } else {
-                return getSegmentedLookupTableCache(key).getNextValue(date, shiftForwardUnits);
+                return lookupTableCache.getNextValue(date, shiftForwardUnits);
             }
         } finally {
             readLock.unlock();

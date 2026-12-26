@@ -34,7 +34,6 @@ import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCach
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCache.InconsistencyReason;
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesProperties;
 import de.invesdwin.context.persistence.timeseriesdb.UpdateAttemptVerdict;
-import de.invesdwin.context.persistence.timeseriesdb.buffer.FileBufferCache;
 import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.ITimeSeriesDirectoryHashKey;
 import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.TimeSeriesDirectoryHashKey;
 import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.version.data.TimeSeriesDirectoryHashKeyVersionData;
@@ -402,9 +401,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private boolean maybeInitSegmentAsync(final SegmentedKey<K> segmentedKey) {
-        if (!assertValidSegment(segmentedKey)) {
-            return false;
-        }
         //1. check segment status in series storage
         final IReadWriteLock segmentTableLock = segmentedTable.getTableLock(segmentedKey);
         final ILock segmentReadLock = segmentTableLock.readLock();
@@ -421,6 +417,9 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         }
         //2. if not existing or false, set status to false -> start segment update -> after update set status to true
         if (status == null || status == SegmentStatus.INITIALIZING) {
+            if (!assertValidSegment(segmentedKey)) {
+                return false;
+            }
             Future<?> future = segmentedKey_maybeInitSegmentAsyncFuture.get(segmentedKey);
             final String reason;
             if (future == null || future.isDone()) {
@@ -470,13 +469,13 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
     public boolean maybeInitSegmentSync(final SegmentedKey<K> segmentedKey,
             final Function<SegmentedKey<K>, ICloseableIterable<? extends V>> source) {
-        if (!assertValidSegment(segmentedKey)) {
-            return false;
-        }
         //1. check segment status in series storage
         final IReentrantReadWriteLock segmentTableLock = segmentedTable.getTableLock(segmentedKey);
         SegmentStatus status = getSegmentStatusWithReadLock(segmentedKey, segmentTableLock);
         if (status != null && status != SegmentStatus.INITIALIZING) {
+            return false;
+        }
+        if (!assertValidSegment(segmentedKey)) {
             return false;
         }
         /*
@@ -924,7 +923,13 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     public ICloseableIterable<V> readRangeValuesReverse(final FDate from, final FDate to, final ILock readLock,
             final ISkipMemoryFileSummaryFunction skipFileFunction) {
         final FDate firstAvailableSegmentFrom = getFirstAvailableSegmentFrom(key);
+        if (firstAvailableSegmentFrom == null) {
+            return EmptyCloseableIterable.getInstance();
+        }
         final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, to);
+        if (lastAvailableSegmentTo == null) {
+            return EmptyCloseableIterable.getInstance();
+        }
         //adjust dates directly to prevent unnecessary segment calculations
         final FDate adjFrom = FDates.min(from, lastAvailableSegmentTo);
         final FDate adjTo = FDates.max(to, firstAvailableSegmentFrom);
@@ -1115,7 +1120,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private void clearCaches() {
-        FileBufferCache.remove(hashKey);
         cachedFirstValue = null;
         cachedLastValue = null;
         cachedPrevLastAvailableSegmentToWithLive = null;
@@ -1146,10 +1150,16 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
     private long latestValueIndexLookup(final FDate date) {
         final FDate firstAvailableSegmentFrom = getFirstAvailableSegmentFrom(key);
+        if (firstAvailableSegmentFrom == null) {
+            return -1L;
+        }
         //already adjusted on the outside
         final FDate adjFrom = date;
         final FDate adjTo = firstAvailableSegmentFrom;
         final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, adjFrom);
+        if (lastAvailableSegmentTo == null) {
+            return -1L;
+        }
         final ISegmentFinder segmentFinder = getSegmentFinder(key);
         final ICloseableIterable<TimeRange> segmentsReverse = getSegmentsReverse(segmentFinder,
                 segmentFinder.getDay(adjFrom), segmentFinder.getDay(adjTo), lastAvailableSegmentTo);
@@ -1218,10 +1228,16 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         final int indexNumber = 0;
         final SingleValue value = storage.getOrLoad_latestValueLookupTable(hashKey, version, indexNumber, date, () -> {
             final FDate firstAvailableSegmentFrom = getFirstAvailableSegmentFrom(key);
+            if (firstAvailableSegmentFrom == null) {
+                return null;
+            }
             //already adjusted on the outside
             final FDate adjFrom = date;
             final FDate adjTo = firstAvailableSegmentFrom;
             final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, adjFrom);
+            if (lastAvailableSegmentTo == null) {
+                return null;
+            }
             final ISegmentFinder segmentFinder = getSegmentFinder(key);
             final ICloseableIterable<TimeRange> segmentsReverse = getSegmentsReverse(segmentFinder,
                     segmentFinder.getDay(adjFrom), segmentFinder.getDay(adjTo), lastAvailableSegmentTo);
@@ -1369,6 +1385,9 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     private V getPreviousValueByValue(final FDate date, final int shiftBackUnits) {
         assertShiftUnitsPositiveNonZero(shiftBackUnits);
         final V firstValue = getFirstValue();
+        if (firstValue == null) {
+            return null;
+        }
         final FDate firstTime = segmentedTable.extractEndTime(firstValue);
         if (date.isBeforeOrEqualToNotNullSafe(firstTime)) {
             return firstValue;

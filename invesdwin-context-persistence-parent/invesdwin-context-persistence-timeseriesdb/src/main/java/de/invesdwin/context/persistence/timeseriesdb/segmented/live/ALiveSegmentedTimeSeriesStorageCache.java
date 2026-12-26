@@ -342,34 +342,7 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     private V getPreviousValueByValue(final FDate date, final int shiftBackUnits) {
-        if (liveSegment == null) {
-            //no live segment, go with historical
-            return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
-        } else if (liveSegment.getSegmentedKey().getSegment().getFrom().isAfterNotNullSafe(date)) {
-            //live segment is after requested range, go with historical
-            return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
-        } else {
-            //use both segments
-            final MutableReference<V> previousValue = new MutableReference<>();
-            final MutableInt shiftBackRemaining = new MutableInt(shiftBackUnits);
-            try (ICloseableIterator<V> rangeValuesReverse = readRangeValuesReverse(date, null, DisabledLock.INSTANCE,
-                    file -> {
-                        final boolean skip = previousValue.get() != null
-                                && file.getValueCount() < shiftBackRemaining.intValue();
-                        if (skip) {
-                            shiftBackRemaining.subtract(file.getValueCount());
-                        }
-                        return skip;
-                    }).iterator()) {
-                while (shiftBackRemaining.intValue() >= 0) {
-                    previousValue.set(rangeValuesReverse.next());
-                    shiftBackRemaining.decrement();
-                }
-            } catch (final NoSuchElementException e) {
-                //ignore
-            }
-            return previousValue.get();
-        }
+        return getPreviousValueByIndex(date, shiftBackUnits);
     }
 
     public V getNextValue(final FDate date, final int shiftForwardUnits) {

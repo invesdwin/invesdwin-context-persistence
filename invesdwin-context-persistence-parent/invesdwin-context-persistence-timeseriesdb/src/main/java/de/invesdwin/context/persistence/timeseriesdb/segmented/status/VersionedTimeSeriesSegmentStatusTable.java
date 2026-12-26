@@ -126,6 +126,8 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
 
         if (status.isComplete()) {
             terminalStatusCache.put(timeRange, status);
+        } else {
+            terminalStatusCache.remove(timeRange);
         }
         maybeTouchUpdateMarker();
     }
@@ -191,6 +193,7 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
 
             // Evict any ranges that were deleted directly from disk by other processes
             knownRanges.retainAll(currentDiskRanges);
+            terminalStatusCache.keySet().retainAll(currentDiskRanges);
             lastDirectoryScan = currentModTime;
         }
     }
