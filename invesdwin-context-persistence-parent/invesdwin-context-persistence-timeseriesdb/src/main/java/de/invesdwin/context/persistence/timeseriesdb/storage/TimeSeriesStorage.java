@@ -2,6 +2,7 @@ package de.invesdwin.context.persistence.timeseriesdb.storage;
 
 import java.io.File;
 import java.nio.file.NoSuchFileException;
+import java.util.Map;
 import java.util.function.Supplier;
 
 import javax.annotation.concurrent.ThreadSafe;
@@ -18,7 +19,9 @@ import de.invesdwin.context.persistence.timeseriesdb.storage.key.HashRangeKey;
 import de.invesdwin.context.persistence.timeseriesdb.storage.key.HashRangeKeySerde;
 import de.invesdwin.context.persistence.timeseriesdb.storage.key.HashRangeShiftUnitsKey;
 import de.invesdwin.context.persistence.timeseriesdb.storage.key.HashRangeShiftUnitsKeySerde;
+import de.invesdwin.util.collections.factory.ILockCollectionFactory;
 import de.invesdwin.util.error.Throwables;
+import de.invesdwin.util.lang.Files;
 import de.invesdwin.util.lang.Objects;
 import de.invesdwin.util.marshallers.serde.ISerde;
 import de.invesdwin.util.time.date.FDate;
@@ -34,96 +37,21 @@ public class TimeSeriesStorage {
     public static final PersistentMapType DEFAULT_MAP_TYPE = PersistentMapType.DISK_FAST;
     private final ITimeSeriesDirectory directory;
     private final ICompressionFactory compressionFactory;
-    private final APersistentMap<HashRangeKey, SingleValue> latestValueLookupTable;
-    private final APersistentMap<HashRangeShiftUnitsKey, SingleValue> previousValueLookupTable;
-    private final APersistentMap<HashRangeShiftUnitsKey, SingleValue> nextValueLookupTable;
+    /**
+     * Each lookup table is partitioned per hash key so a range delete for one key never destroys or scans another key's
+     * persistent entries. Partition maps are created lazily on first access and carry their own reset marker key.
+     */
+    private final Map<String, APersistentMap<HashRangeKey, SingleValue>> latestValueLookupTables = ILockCollectionFactory
+            .getInstance(true).newConcurrentMap();
+    private final Map<String, APersistentMap<HashRangeShiftUnitsKey, SingleValue>> previousValueLookupTables = ILockCollectionFactory
+            .getInstance(true).newConcurrentMap();
+    private final Map<String, APersistentMap<HashRangeShiftUnitsKey, SingleValue>> nextValueLookupTables = ILockCollectionFactory
+            .getInstance(true).newConcurrentMap();
 
     public TimeSeriesStorage(final ITimeSeriesDirectory directory, final Integer valueFixedLength,
             final ICompressionFactory compressionFactory) {
         this.directory = directory;
         this.compressionFactory = compressionFactory;
-        this.latestValueLookupTable = new APersistentMap<HashRangeKey, SingleValue>("latestValueLookupTable") {
-            @Override
-            public File getDirectory() {
-                return directory.getDirectoryPerNode();
-            }
-
-            @Override
-            public ISerde<SingleValue> newValueSerde() {
-                return FastLZ4CompressionFactory.INSTANCE.maybeWrap(SingleValueSerde.GET);
-            }
-
-            @Override
-            public ISerde<HashRangeKey> newKeySerde() {
-                return HashRangeKeySerde.GET;
-            }
-
-            //            @Override
-            //            protected void onDeleteTableFinished() {
-            //                throw new CorruptedTimeSeriesStorageException(getName());
-            //            }
-
-            @Override
-            protected IPersistentMapFactory<HashRangeKey, SingleValue> newFactory() {
-                return getMapType().newFactory();
-            }
-        };
-        this.nextValueLookupTable = new APersistentMap<HashRangeShiftUnitsKey, SingleValue>("nextValueLookupTable") {
-            @Override
-            public File getDirectory() {
-                return directory.getDirectoryPerNode();
-            }
-
-            @Override
-            public ISerde<HashRangeShiftUnitsKey> newKeySerde() {
-                return HashRangeShiftUnitsKeySerde.GET;
-            }
-
-            @Override
-            public ISerde<SingleValue> newValueSerde() {
-                return FastLZ4CompressionFactory.INSTANCE.maybeWrap(SingleValueSerde.GET);
-            }
-
-            //            @Override
-            //            protected void onDeleteTableFinished() {
-            //                throw new CorruptedTimeSeriesStorageException(getName());
-            //            }
-
-            @Override
-            protected IPersistentMapFactory<HashRangeShiftUnitsKey, SingleValue> newFactory() {
-                return getMapType().newFactory();
-            }
-        };
-        this.previousValueLookupTable = new APersistentMap<HashRangeShiftUnitsKey, SingleValue>(
-                "previousValueLookupTable") {
-            @Override
-            public File getDirectory() {
-                return directory.getDirectoryPerNode();
-            }
-
-            @Override
-            public ISerde<HashRangeShiftUnitsKey> newKeySerde() {
-                return HashRangeShiftUnitsKeySerde.GET;
-            }
-
-            @Override
-            public ISerde<SingleValue> newValueSerde() {
-                return FastLZ4CompressionFactory.INSTANCE.maybeWrap(SingleValueSerde.GET);
-            }
-
-            //            @Override
-            //            protected void onDeleteTableFinished() {
-            //                throw new CorruptedTimeSeriesStorageException(getName());
-            //            }
-
-            @Override
-            protected IPersistentMapFactory<HashRangeShiftUnitsKey, SingleValue> newFactory() {
-                return getMapType().newFactory();
-            }
-        };
-        maybeResetTable(latestValueLookupTable);
-        maybeResetTable(nextValueLookupTable);
-        maybeResetTable(previousValueLookupTable);
     }
 
     private void maybeResetTable(final APersistentMap<?, ?> table) {
@@ -201,104 +129,259 @@ public class TimeSeriesStorage {
     }
 
     public void close() {
-        latestValueLookupTable.close();
-        previousValueLookupTable.close();
-        nextValueLookupTable.close();
+        closePartitions(latestValueLookupTables);
+        closePartitions(previousValueLookupTables);
+        closePartitions(nextValueLookupTables);
     }
 
+    private static <K, V> void closePartitions(final Map<String, APersistentMap<K, V>> partitions) {
+        for (final APersistentMap<K, V> partition : partitions.values()) {
+            try {
+                partition.close();
+            } catch (final ClassCastException e) {
+                //the on-heap map implementation is a plain ConcurrentHashMap that is not Closeable and holds no
+                //resource; the close manager cast fails in Closeables and the table is reclaimed by GC
+            }
+        }
+        partitions.clear();
+    }
+
+    private String partitionKey(final String hashKey) {
+        return Files.normalizeFileName(hashKey);
+    }
+
+    private String partitionTableName(final String tablePrefix, final String normalizedHashKey) {
+        return tablePrefix + "_" + normalizedHashKey;
+    }
+
+    private APersistentMap<HashRangeKey, SingleValue> getLatestValueLookupTable(final String hashKey) {
+        final String normalizedHashKey = partitionKey(hashKey);
+        APersistentMap<HashRangeKey, SingleValue> partition = latestValueLookupTables.get(normalizedHashKey);
+        if (partition == null) {
+            synchronized (latestValueLookupTables) {
+                partition = latestValueLookupTables.get(normalizedHashKey);
+                if (partition == null) {
+                    partition = newLatestValueLookupTable(normalizedHashKey);
+                    maybeResetTable(partition);
+                    latestValueLookupTables.put(normalizedHashKey, partition);
+                }
+            }
+        }
+        return partition;
+    }
+
+    private APersistentMap<HashRangeKey, SingleValue> newLatestValueLookupTable(final String normalizedHashKey) {
+        return new APersistentMap<HashRangeKey, SingleValue>(
+                partitionTableName("latestValueLookupTable", normalizedHashKey)) {
+            @Override
+            public File getDirectory() {
+                return directory.getDirectoryPerNode();
+            }
+
+            @Override
+            public ISerde<SingleValue> newValueSerde() {
+                return FastLZ4CompressionFactory.INSTANCE.maybeWrap(SingleValueSerde.GET);
+            }
+
+            @Override
+            public ISerde<HashRangeKey> newKeySerde() {
+                return HashRangeKeySerde.GET;
+            }
+
+            @Override
+            protected IPersistentMapFactory<HashRangeKey, SingleValue> newFactory() {
+                return getMapType().newFactory();
+            }
+        };
+    }
+
+    private APersistentMap<HashRangeShiftUnitsKey, SingleValue> getNextValueLookupTable(final String hashKey) {
+        final String normalizedHashKey = partitionKey(hashKey);
+        APersistentMap<HashRangeShiftUnitsKey, SingleValue> partition = nextValueLookupTables.get(normalizedHashKey);
+        if (partition == null) {
+            synchronized (nextValueLookupTables) {
+                partition = nextValueLookupTables.get(normalizedHashKey);
+                if (partition == null) {
+                    partition = newNextValueLookupTable(normalizedHashKey);
+                    maybeResetTable(partition);
+                    nextValueLookupTables.put(normalizedHashKey, partition);
+                }
+            }
+        }
+        return partition;
+    }
+
+    private APersistentMap<HashRangeShiftUnitsKey, SingleValue> newNextValueLookupTable(
+            final String normalizedHashKey) {
+        return new APersistentMap<HashRangeShiftUnitsKey, SingleValue>(
+                partitionTableName("nextValueLookupTable", normalizedHashKey)) {
+            @Override
+            public File getDirectory() {
+                return directory.getDirectoryPerNode();
+            }
+
+            @Override
+            public ISerde<HashRangeShiftUnitsKey> newKeySerde() {
+                return HashRangeShiftUnitsKeySerde.GET;
+            }
+
+            @Override
+            public ISerde<SingleValue> newValueSerde() {
+                return FastLZ4CompressionFactory.INSTANCE.maybeWrap(SingleValueSerde.GET);
+            }
+
+            @Override
+            protected IPersistentMapFactory<HashRangeShiftUnitsKey, SingleValue> newFactory() {
+                return getMapType().newFactory();
+            }
+        };
+    }
+
+    private APersistentMap<HashRangeShiftUnitsKey, SingleValue> getPreviousValueLookupTable(final String hashKey) {
+        final String normalizedHashKey = partitionKey(hashKey);
+        APersistentMap<HashRangeShiftUnitsKey, SingleValue> partition = previousValueLookupTables
+                .get(normalizedHashKey);
+        if (partition == null) {
+            synchronized (previousValueLookupTables) {
+                partition = previousValueLookupTables.get(normalizedHashKey);
+                if (partition == null) {
+                    partition = newPreviousValueLookupTable(normalizedHashKey);
+                    maybeResetTable(partition);
+                    previousValueLookupTables.put(normalizedHashKey, partition);
+                }
+            }
+        }
+        return partition;
+    }
+
+    private APersistentMap<HashRangeShiftUnitsKey, SingleValue> newPreviousValueLookupTable(
+            final String normalizedHashKey) {
+        return new APersistentMap<HashRangeShiftUnitsKey, SingleValue>(
+                partitionTableName("previousValueLookupTable", normalizedHashKey)) {
+            @Override
+            public File getDirectory() {
+                return directory.getDirectoryPerNode();
+            }
+
+            @Override
+            public ISerde<HashRangeShiftUnitsKey> newKeySerde() {
+                return HashRangeShiftUnitsKeySerde.GET;
+            }
+
+            @Override
+            public ISerde<SingleValue> newValueSerde() {
+                return FastLZ4CompressionFactory.INSTANCE.maybeWrap(SingleValueSerde.GET);
+            }
+
+            @Override
+            protected IPersistentMapFactory<HashRangeShiftUnitsKey, SingleValue> newFactory() {
+                return getMapType().newFactory();
+            }
+        };
+    }
+
+    /**
+     * Deletes only the entries of one hash key's partition (or destroys that partition's file on a map type that does
+     * not free removed entries); every other key's partition is a separate persistent map and stays intact.
+     */
     public void deleteRange_latestValueLookupTable(final String hashKey) {
+        final APersistentMap<HashRangeKey, SingleValue> partition = getLatestValueLookupTable(hashKey);
         if (getMapType().isRemoveFullySupported()) {
-            latestValueLookupTable.removeAll((key) -> {
+            partition.removeAll((key) -> {
                 return hashKey.equals(key.getHashKey());
             });
         } else {
             //chronicle map does not really support deleting entries, the file size gets bloaded which causes significant I/O
-            if (!latestValueLookupTable.isEmpty()) {
-                latestValueLookupTable.deleteTable();
+            if (!partition.isEmpty()) {
+                partition.deleteTable();
             }
         }
-        updateResetTable(latestValueLookupTable);
+        updateResetTable(partition);
     }
 
     public void deleteRange_latestValueLookupTable(final String hashKey, final FDate above) {
         if (above == null) {
             deleteRange_latestValueLookupTable(hashKey);
         } else {
+            final APersistentMap<HashRangeKey, SingleValue> partition = getLatestValueLookupTable(hashKey);
             if (getMapType().isRemoveFullySupported()) {
-                latestValueLookupTable.removeAll((key) -> {
+                partition.removeAll((key) -> {
                     return hashKey.equals(key.getHashKey()) && key.getRangeKey().isAfterOrEqualToNotNullSafe(above);
                 });
             } else {
                 //chronicle map does not really support deleting entries, the file size gets bloaded which causes significant I/O
-                if (!latestValueLookupTable.isEmpty()) {
-                    latestValueLookupTable.deleteTable();
+                if (!partition.isEmpty()) {
+                    partition.deleteTable();
                 }
             }
-            updateResetTable(latestValueLookupTable);
+            updateResetTable(partition);
         }
     }
 
     public void deleteRange_nextValueLookupTable(final String hashKey) {
+        final APersistentMap<HashRangeShiftUnitsKey, SingleValue> partition = getNextValueLookupTable(hashKey);
         if (getMapType().isRemoveFullySupported()) {
-            nextValueLookupTable.removeAll((key) -> {
+            partition.removeAll((key) -> {
                 return hashKey.equals(key.getHashKey());
             });
         } else {
             //chronicle map does not really support deleting entries, the file size gets bloaded which causes significant I/O
-            if (!nextValueLookupTable.isEmpty()) {
-                nextValueLookupTable.deleteTable();
+            if (!partition.isEmpty()) {
+                partition.deleteTable();
             }
         }
-        updateResetTable(nextValueLookupTable);
+        updateResetTable(partition);
     }
 
     public void deleteRange_previousValueLookupTable(final String hashKey) {
+        final APersistentMap<HashRangeShiftUnitsKey, SingleValue> partition = getPreviousValueLookupTable(hashKey);
         if (getMapType().isRemoveFullySupported()) {
-            previousValueLookupTable.removeAll((key) -> {
+            partition.removeAll((key) -> {
                 return hashKey.equals(key.getHashKey());
             });
         } else {
             //chronicle map does not really support deleting entries, the file size gets bloaded which causes significant I/O
-            if (!previousValueLookupTable.isEmpty()) {
-                previousValueLookupTable.deleteTable();
+            if (!partition.isEmpty()) {
+                partition.deleteTable();
             }
         }
-        updateResetTable(previousValueLookupTable);
+        updateResetTable(partition);
     }
 
     public void deleteRange_previousValueLookupTable(final String hashKey, final FDate above) {
         if (above == null) {
             deleteRange_previousValueLookupTable(hashKey);
         } else {
+            final APersistentMap<HashRangeShiftUnitsKey, SingleValue> partition = getPreviousValueLookupTable(hashKey);
             if (getMapType().isRemoveFullySupported()) {
-                previousValueLookupTable.removeAll((key) -> {
+                partition.removeAll((key) -> {
                     return hashKey.equals(key.getHashKey()) && key.getRangeKey().isAfterOrEqualToNotNullSafe(above);
                 });
             } else {
                 //chronicle map does not really support deleting entries, the file size gets bloaded which causes significant I/O
-                if (!previousValueLookupTable.isEmpty()) {
-                    previousValueLookupTable.deleteTable();
+                if (!partition.isEmpty()) {
+                    partition.deleteTable();
                 }
             }
-            updateResetTable(previousValueLookupTable);
+            updateResetTable(partition);
         }
     }
 
     public SingleValue getOrLoad_latestValueLookupTable(final String hashKey, final int version, final int indexNumber,
             final FDate key, final Supplier<SingleValue> loadable) {
-        return latestValueLookupTable.getOrLoad(new HashRangeKey(hashKey, version, indexNumber, key), loadable);
+        return getLatestValueLookupTable(hashKey)
+                .getOrLoad(new HashRangeKey(hashKey, version, indexNumber, key), loadable);
     }
 
     public SingleValue getOrLoad_nextValueLookupTable(final String hashKey, final int version, final int indexNumber,
             final FDate date, final int shiftForwardUnits, final Supplier<SingleValue> loadable) {
-        return nextValueLookupTable.getOrLoad(
+        return getNextValueLookupTable(hashKey).getOrLoad(
                 new HashRangeShiftUnitsKey(hashKey, version, indexNumber, date, shiftForwardUnits), loadable);
     }
 
     public SingleValue getOrLoad_previousValueLookupTable(final String hashKey, final int version,
             final int indexNumber, final FDate date, final int shiftBackUnits, final Supplier<SingleValue> loadable) {
-        return previousValueLookupTable
-                .getOrLoad(new HashRangeShiftUnitsKey(hashKey, version, indexNumber, date, shiftBackUnits), loadable);
+        return getPreviousValueLookupTable(hashKey).getOrLoad(
+                new HashRangeShiftUnitsKey(hashKey, version, indexNumber, date, shiftBackUnits), loadable);
     }
-
 }
