@@ -45,7 +45,7 @@ public class ALiveSegmentedTimeSeriesDBWithCacheTest extends ABaseDBWithCacheTes
         warmUpCacheSingletons();
     }
 
-    public static final class TestLiveSegmentedTimeSeriesDB extends ALiveSegmentedTimeSeriesDB<String, FDate> {
+    public static class TestLiveSegmentedTimeSeriesDB extends ALiveSegmentedTimeSeriesDB<String, FDate> {
         private final ISegmentFinder segmentFinder;
         private FDate curTime = null;
         private final List<FDate> entities;
