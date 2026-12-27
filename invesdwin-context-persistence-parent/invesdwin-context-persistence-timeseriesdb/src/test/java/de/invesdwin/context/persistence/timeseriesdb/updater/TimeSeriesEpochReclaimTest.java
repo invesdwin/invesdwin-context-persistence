@@ -4,6 +4,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -62,8 +63,56 @@ public class TimeSeriesEpochReclaimTest extends ATest {
 
     private static final int BATCH_FLUSH_INTERVAL = 4;
     private static final String KEY = "reclaimKey";
-
     private File baseDirectory;
+
+    /**
+     * Every valid generation candidate is parsed exactly once per reclaim walk, and malformed names are rejected before
+     * parsing; ordering and chain resolution consume the parsed GenerationFile records instead of re-parsing names.
+     */
+    @Test
+    public void generationWalkParsesValidCandidatesOnceAndExcludesMalformed() throws Exception {
+        final ATimeSeriesDB<String, FDate> table = newTable("generationParseTrace");
+        final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
+        newUpdater(table, KEY, WrapperCloseableIterable.maybeWrap(newValues(1, 4)), false).update().close();
+        newUpdater(table, KEY, WrapperCloseableIterable.maybeWrap(newValues(1, 8)), false).update().close();
+        final File dataDirectory = lookup.getDirectoryHashKeyVersionMemory()
+                .getDirectoryHashKeyVersionDataShared();
+        final int validGenerations = findGenerations(dataDirectory).size();
+        Assertions.checkTrue(validGenerations >= 1, "the fixture must have a valid generation");
+        final String[] malformed = new String[] { "foo_memory.index", "-_memory.index", "2147483648_memory.index",
+                "-2147483648_memory.index" };
+        for (final String name : malformed) {
+            Files.writeStringToFile(new File(dataDirectory, name), "malformed", Charsets.defaultCharset());
+        }
+        final List<File> candidates = new ArrayList<>();
+        final File[] listed = dataDirectory.listFiles();
+        Assertions.checkNotNull(listed, "the data directory must be listable");
+        for (final File file : listed) {
+            candidates.add(file);
+        }
+        final AtomicInteger trace = new AtomicInteger();
+        TimeSeriesEpochReclaim.setGenerationParseTrace(trace);
+        try {
+            final List<TimeSeriesEpochReclaim.GenerationFile> parsed = TimeSeriesEpochReclaim
+                    .parseGenerationFiles(candidates);
+            Assertions.assertThat(parsed).as("only valid generation candidates are parsed").hasSize(validGenerations);
+            Assertions.assertThat(trace.get()).as("each valid candidate is parsed once").isEqualTo(validGenerations);
+            for (final TimeSeriesEpochReclaim.GenerationFile generation : parsed) {
+                Assertions.assertThat(generation.getNumber()).isGreaterThanOrEqualTo(0);
+                Assertions.assertThat(generation.getName()).endsWith("_memory.index");
+                for (final String malformedName : malformed) {
+                    Assertions.assertThat(generation.getName()).isNotEqualTo(malformedName);
+                }
+            }
+            trace.set(0);
+            TimeSeriesEpochReclaim.reclaimObsoleteEpochs(lookup);
+            Assertions.assertThat(trace.get())
+                    .as("one sweep parses each valid candidate exactly once")
+                    .isEqualTo(validGenerations);
+        } finally {
+            TimeSeriesEpochReclaim.setGenerationParseTrace(null);
+        }
+    }
 
     @Override
     public void setUp() throws Exception {

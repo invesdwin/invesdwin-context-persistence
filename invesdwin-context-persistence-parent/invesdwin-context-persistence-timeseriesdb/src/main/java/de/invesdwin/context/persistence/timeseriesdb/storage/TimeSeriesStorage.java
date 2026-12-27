@@ -2,6 +2,7 @@ package de.invesdwin.context.persistence.timeseriesdb.storage;
 
 import java.io.File;
 import java.nio.file.NoSuchFileException;
+import java.security.MessageDigest;
 import java.util.Map;
 import java.util.function.Supplier;
 
@@ -23,6 +24,7 @@ import de.invesdwin.util.collections.factory.ILockCollectionFactory;
 import de.invesdwin.util.error.Throwables;
 import de.invesdwin.util.lang.Files;
 import de.invesdwin.util.lang.Objects;
+import de.invesdwin.util.lang.string.Charsets;
 import de.invesdwin.util.marshallers.serde.ISerde;
 import de.invesdwin.util.time.date.FDate;
 
@@ -35,6 +37,8 @@ public class TimeSeriesStorage {
      * threshold of removals and it slows down significantly when above 1.5gb in size.
      */
     public static final PersistentMapType DEFAULT_MAP_TYPE = PersistentMapType.DISK_FAST;
+    private static final int MAX_PARTITION_TABLE_NAME_LENGTH = Files.MAX_FILE_NAME_LENGTH - 20;
+
     private final ITimeSeriesDirectory directory;
     private final ICompressionFactory compressionFactory;
     /**
@@ -80,7 +84,7 @@ public class TimeSeriesStorage {
             new Log(TimeSeriesStorage.class).warn("Corrupted reset-marker [%s] in per-node storage properties of [%s], forcing table reset", key, directory.getStorageName(), e);
             table.deleteTable();
             directory.getStoragePropertiesPerNode().remove(key);
-            updateResetTableUnchecked(table, lastResetShared, FDate.now());
+            updateResetTableUnchecked(table, lastResetShared, now);
             return;
         }
         if (!Objects.equals(now, lastResetPerNode)) {
@@ -110,7 +114,7 @@ public class TimeSeriesStorage {
     }
 
     private String newResetTableKey(final APersistentMap<?, ?> table) {
-        return table.getName() + ".reset";
+        return "reset/" + table.getName() + ".reset";
     }
 
     /**
@@ -150,8 +154,29 @@ public class TimeSeriesStorage {
         return Files.normalizeFileName(hashKey);
     }
 
-    private String partitionTableName(final String tablePrefix, final String normalizedHashKey) {
-        return tablePrefix + "_" + normalizedHashKey;
+    public String partitionTableName(final String tablePrefix, final String normalizedHashKey) {
+        final String candidate = tablePrefix + "_" + normalizedHashKey;
+        if (candidate.length() <= MAX_PARTITION_TABLE_NAME_LENGTH) {
+            return candidate;
+        }
+        return tablePrefix + "_" + sha256Hex(normalizedHashKey);
+    }
+
+    private static String sha256Hex(final String value) {
+        try {
+            final byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(Charsets.defaultCharset()));
+            final StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (final byte b : digest) {
+                final int unsigned = b & 0xff;
+                if (unsigned < 16) {
+                    sb.append('0');
+                }
+                sb.append(Integer.toHexString(unsigned));
+            }
+            return sb.toString();
+        } catch (final Exception e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private APersistentMap<HashRangeKey, SingleValue> getLatestValueLookupTable(final String hashKey) {

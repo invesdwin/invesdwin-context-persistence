@@ -9,6 +9,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -58,7 +59,7 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
     private final Set<TimeRange> currentDiskRanges = ILockCollectionFactory.getInstance(false).newSet();
 
     private volatile FDate lastDirectoryScan = null;
-
+    private final AtomicLong revision = new AtomicLong();
     public VersionedTimeSeriesSegmentStatusTable(final File updateMarkerFile, final File directory, final int version) {
         //CHECKSTYLE:OFF
         this(updateMarkerFile, new AtomicNioFileChannel(FileChannelPath.newDirectory(directory)), version);
@@ -75,6 +76,12 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
 
     public int getVersion() {
         return version;
+    }
+
+    @Override
+    public long getRevision() {
+        syncCacheWithDirectory();
+        return revision.get();
     }
 
     @Override
@@ -129,6 +136,7 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
         } else {
             terminalStatusCache.remove(timeRange);
         }
+        revision.incrementAndGet();
         maybeTouchUpdateMarker();
     }
 
@@ -195,6 +203,7 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
             knownRanges.retainAll(currentDiskRanges);
             terminalStatusCache.keySet().retainAll(currentDiskRanges);
             lastDirectoryScan = currentModTime;
+            revision.incrementAndGet();
         }
     }
 
@@ -223,6 +232,7 @@ public class VersionedTimeSeriesSegmentStatusTable implements ITimeSeriesSegment
         terminalStatusCache.remove(segment);
         knownRanges.remove(segment);
         getChannelForRange(segment).delete();
+        revision.incrementAndGet();
     }
 
     private AtomicNioFileChannel getChannelForRange(final TimeRange timeRange) {

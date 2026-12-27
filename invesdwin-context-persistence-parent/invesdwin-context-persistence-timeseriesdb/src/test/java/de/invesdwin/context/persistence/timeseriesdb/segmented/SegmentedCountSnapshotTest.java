@@ -1,6 +1,8 @@
 package de.invesdwin.context.persistence.timeseriesdb.segmented;
 
 import java.io.File;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -11,8 +13,10 @@ import org.junit.jupiter.api.Test;
 import de.invesdwin.context.ContextProperties;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.ITimeSeriesBaseDirectory;
 import de.invesdwin.context.persistence.timeseriesdb.directory.base.TimeSeriesBaseDirectory;
+import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.version.data.ITimeSeriesDirectoryHashKeyVersionData;
 import de.invesdwin.context.persistence.timeseriesdb.segmented.finder.HistoricalCacheSegmentFinder;
 import de.invesdwin.context.persistence.timeseriesdb.segmented.finder.ISegmentFinder;
+import de.invesdwin.context.persistence.timeseriesdb.segmented.status.ITimeSeriesSegmentStatusTable;
 import de.invesdwin.context.test.ATest;
 import de.invesdwin.util.assertions.Assertions;
 import de.invesdwin.util.collections.iterable.EmptyCloseableIterable;
@@ -20,6 +24,8 @@ import de.invesdwin.util.collections.iterable.ICloseableIterable;
 import de.invesdwin.util.collections.iterable.WrapperCloseableIterable;
 import de.invesdwin.util.collections.loadingcache.historical.AHistoricalCache;
 import de.invesdwin.util.lang.Files;
+import de.invesdwin.util.lang.reflection.Reflections;
+import de.invesdwin.util.lang.string.Charsets;
 import de.invesdwin.util.marshallers.serde.ISerde;
 import de.invesdwin.util.marshallers.serde.basic.FDateSerde;
 import de.invesdwin.util.time.date.FDate;
@@ -181,6 +187,106 @@ public class SegmentedCountSnapshotTest extends ATest {
         } finally {
             db.close();
         }
+    }
+
+    /**
+     * External status-file deletion and completion change the rows without moving the local reset epoch; the status
+     * revision token must rebuild size, prefix and latest-index lookups instead of serving the stale snapshot.
+     */
+    @Test
+    public void externalStatusDeleteAndCompletionRebuildSnapshotWithoutResetEpoch() throws Exception {
+        final SnapshotDB db = newSnapshotDB("externalStatus");
+        try {
+            final ASegmentedTimeSeriesLookupStorageCache<String, FDate> cache = db.getSegmentedLookupTableCache(KEY);
+            final TimeRange segment2015 = db.segmentOf(KEY, 2015);
+            final TimeRange segment2016 = db.segmentOf(KEY, 2016);
+            final TimeRange segment2017 = db.segmentOf(KEY, 2017);
+            initSegment(cache, KEY, segment2015, values(2015, 2, 3));
+            initSegment(cache, KEY, segment2016, values(2016, 2, 4));
+            Assertions.assertThat(cache.size()).isEqualTo(5L);
+            Assertions.assertThat(cache.getPrecedingValueCount(new SegmentedKey<>(KEY, segment2017)))
+                    .isEqualTo(5L);
+            Assertions.assertThat(cache.getLatestValueIndex(FDateBuilder.newDate(2016, 1, 4))).isEqualTo(4L);
+
+            final File statusDirectory = segmentStatusDirectory(cache);
+            final File status2016 = statusFile(statusDirectory, segment2016);
+            Assertions.assertThat(status2016).exists();
+            Files.deleteQuietly(status2016);
+            FTimeUnit.MILLISECONDS.sleep(15);
+
+            Assertions.assertThat(cache.size())
+                    .as("external status deletion must invalidate the cached segment-count snapshot")
+                    .isEqualTo(2L);
+            Assertions.assertThat(cache.getPrecedingValueCount(new SegmentedKey<>(KEY, segment2016))).isEqualTo(2L);
+
+            Files.writeStringToFile(status2016, SegmentStatus.COMPLETE.name(), Charsets.defaultCharset());
+            FTimeUnit.MILLISECONDS.sleep(15);
+            Assertions.assertThat(cache.size())
+                    .as("externally completed segment must be counted by a rebuilt snapshot")
+                    .isEqualTo(5L);
+            Assertions.assertThat(cache.getPrecedingValueCount(new SegmentedKey<>(KEY, segment2017)))
+                    .isEqualTo(5L);
+            Assertions.assertThat(cache.getLatestValueIndex(FDateBuilder.newDate(2016, 1, 4)))
+                    .as("latest index must see the externally completed segment")
+                    .isEqualTo(4L);
+            Assertions.assertThat(cache.getLatestValue(FDateBuilder.newDate(2016, 1, 4)))
+                    .isEqualTo(FDateBuilder.newDate(2016, 1, 4));
+            Assertions.assertThat(cache.getLatestValue(2L)).isEqualTo(FDateBuilder.newDate(2016, 1, 2));
+        } finally {
+            db.close();
+        }
+    }
+
+    /**
+     * Replacing the status revision delegate skips to a strictly larger token than the previous delegate's counter, so
+     * a fresh delegate starting at zero cannot reuse the token the cached snapshot still carries.
+     */
+    @Test
+    public void refreshedRevisionStaysMonotonicAcrossDelegateReplacement() throws Exception {
+        final SnapshotDB db = newSnapshotDB("statusRevisionMonotonic");
+        try {
+            final ASegmentedTimeSeriesLookupStorageCache<String, FDate> cache = db.getSegmentedLookupTableCache(KEY);
+            final ITimeSeriesSegmentStatusTable statusTable = cache.getSegmentStatusTable();
+            final long beforeReplacement = statusTable.getRevision();
+            final long oldDelegateRevision = 100L;
+            Reflections.setFieldValue(statusTable, "revisionDelegate", revisionStub(oldDelegateRevision));
+            final long replacementRevision = beforeReplacement + oldDelegateRevision + 1L;
+            Assertions.assertThat(statusTable.getRevision())
+                    .as("replacement delegate revision time must add one above the previous delegate counter")
+                    .isEqualTo(replacementRevision);
+            Assertions.assertThat(statusTable.getRevision())
+                    .as("a stable delegate keeps the accumulated revision unchanged")
+                    .isEqualTo(replacementRevision);
+        } finally {
+            db.close();
+        }
+    }
+
+    /**
+     * Only the previous delegate's revision counter participates in the replacement-offset cell.
+     */
+    private static ITimeSeriesSegmentStatusTable revisionStub(final long revision) {
+        final InvocationHandler handler = (proxy, method, args) -> {
+            if ("getRevision".equals(method.getName())) {
+                return revision;
+            }
+            throw new UnsupportedOperationException(method.getName());
+        };
+        return (ITimeSeriesSegmentStatusTable) Proxy.newProxyInstance(
+                ITimeSeriesSegmentStatusTable.class.getClassLoader(),
+                new Class<?>[] { ITimeSeriesSegmentStatusTable.class }, handler);
+    }
+
+    private static File segmentStatusDirectory(final ASegmentedTimeSeriesLookupStorageCache<String, FDate> cache) {
+        final ITimeSeriesDirectoryHashKeyVersionData statusData = (ITimeSeriesDirectoryHashKeyVersionData) Reflections
+                .getFieldValue(cache.getSegmentStatusTable(), "directoryHashKeyVersionSegmentStatus");
+        return statusData.getDirectoryHashKeyVersionDataShared();
+    }
+
+    private static File statusFile(final File directory, final TimeRange segment) {
+        final String fileName = segment.getFrom().toString(FDate.FORMAT_NUMBER_DATE_TIME_PS) + "_"
+                + segment.getTo().toString(FDate.FORMAT_NUMBER_DATE_TIME_PS) + ".status";
+        return new File(directory, fileName);
     }
 
     private SnapshotDB newSnapshotDB(final String name) throws Exception {

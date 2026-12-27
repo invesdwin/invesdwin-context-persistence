@@ -2,6 +2,7 @@ package de.invesdwin.context.persistence.timeseriesdb.updater;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -55,6 +56,13 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
     public static final int BATCH_QUEUE_SIZE = 500_000 / DEFAULT_BATCH_FLUSH_INTERVAL;
     public static final boolean LARGE_COMPRESSOR = true;
     private static final Log LOG = new Log(ATimeSeriesUpdater.class);
+
+    /**
+     * Optional test counters for claim-file evaluations and polling iterations in trackRemoteUpdate; production leaves
+     * both null.
+     */
+    private static volatile AtomicInteger claimEvaluationTrace;
+    private static volatile AtomicInteger claimIterationTrace;
 
     private final ISerde<V> valueSerde;
     private final ITimeSeriesDBInternals<K, V> table;
@@ -362,12 +370,23 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
         }
     }
 
+    static void setClaimEvaluationTrace(final AtomicInteger trace) {
+        claimEvaluationTrace = trace;
+    }
+
+    static void setClaimIterationTrace(final AtomicInteger trace) {
+        claimIterationTrace = trace;
+    }
+
+    protected LoopInterruptedCheck newLoopInterruptedCheck() {
+        return new LoopInterruptedCheck(HeartbeatFileChannelLockRegistry.HEARTBEAT_INTERVAL);
+    }
+
     private TimeSeriesUpdaterResult trackRemoteUpdate(final HeartbeatFileChannelLock updateLock,
             final String graphKey) throws IncompleteUpdateRetryableException {
         final IMutableReference<TimeSeriesUpdaterProgress> prevProgress = new MutableReference<>(
                 TimeSeriesUpdaterProgress.EMPTY);
-        final LoopInterruptedCheck loopCheck = new LoopInterruptedCheck(
-                HeartbeatFileChannelLockRegistry.HEARTBEAT_INTERVAL);
+        final LoopInterruptedCheck loopCheck = newLoopInterruptedCheck();
         //true when this very task/pin holder re-demands its own key: the pass must NOT go through adoption-or-refuse,
         //it proceeds with the current published state, whatever it is
         boolean selfServedDemand = false;
@@ -375,7 +394,12 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
         WaitForGraph.beginWait(graphKey);
         try {
             while (true) {
-                if (isLockClaimedByThisJvm(updateLock.getFile())
+                final AtomicInteger iterationTrace = claimIterationTrace;
+                if (iterationTrace != null) {
+                    iterationTrace.incrementAndGet();
+                }
+                final boolean claimedByThisJvm = isLockClaimedByThisJvm(updateLock.getFile());
+                if (claimedByThisJvm
                         && !HeartbeatFileChannelLockRegistry.hasLiveLocalInstance(updateLock.getFile())) {
                     //same-JVM claim without a live registered instance: an orphaned result is stuck in the
                     //finalizer queue (a quiet heap delays it indefinitely) - nudge it so the NEXT tryLock
@@ -420,7 +444,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                                     + " pin of table [" + table.getName() + "] and key [" + key
                                     + "] would close a wait-for cycle inside this JVM - aborting this update attempt"
                                     + " retryably: " + WaitForGraph.describeCycle(graphKey)
-                                    + " localClaim=[" + isLockClaimedByThisJvm(updateLock.getFile())
+                                    + " localClaim=[" + claimedByThisJvm
                                     + ",marker=" + readLockMarker(updateLock.getFile())
                                     + ",registered=" + HeartbeatFileChannelLockRegistry.describeLocalClaim(updateLock.getFile())
                                     + ",tryLockFail=[" + updateLock.getLastTryLockFailureReason() + "]] " + WaitForGraph.describeAll());
@@ -431,7 +455,6 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                 }
                 readUpdateProgress(prevProgress, updateProgressFile);
                 if (loopCheck.checkClockNoInterrupt()) {
-                    final boolean claimedByThisJvm = isLockClaimedByThisJvm(updateLock.getFile());
                     if (updateLock.tryLock()) {
                         try {
                             if (updateFinishedFile.exists()) {
@@ -667,6 +690,10 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
      * claimed by this JVM"; a real same-JVM claim is still visible while its file exists.
      */
     private static boolean isLockClaimedByThisJvm(final File updateLockFile) {
+        final AtomicInteger trace = claimEvaluationTrace;
+        if (trace != null) {
+            trace.incrementAndGet();
+        }
         try {
             return HeartbeatFileChannelLockRegistry.isLockClaimedByThisJvm(updateLockFile);
         } catch (final RuntimeException e) {

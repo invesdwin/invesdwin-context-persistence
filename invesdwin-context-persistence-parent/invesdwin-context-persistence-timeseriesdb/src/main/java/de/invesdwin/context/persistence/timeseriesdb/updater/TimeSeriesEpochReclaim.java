@@ -6,6 +6,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -91,6 +92,11 @@ public final class TimeSeriesEpochReclaim {
      */
     static final int INDEX_GENERATIONS_KEEP_FLOOR = 2;
 
+    /**
+     * Optional test counter for valid generation candidate parses; production leaves it null.
+     */
+    private static volatile AtomicInteger generationParseTrace;
+
     private static final Log LOG = new Log(TimeSeriesEpochReclaim.class);
 
     /**
@@ -144,14 +150,15 @@ public final class TimeSeriesEpochReclaim {
             if (directoryFiles == null) {
                 return;
             }
-            final List<File> generationFiles = new ArrayList<>(directoryFiles.length);
+            final List<GenerationFile> generationFiles = new ArrayList<>(directoryFiles.length);
             final List<File> attemptDataFiles = new ArrayList<>();
             final Set<String> existingNames = ILockCollectionFactory.getInstance(false)
                     .newLinkedSet(directoryFiles.length);
             for (final File directoryFile : directoryFiles) {
                 existingNames.add(directoryFile.getName());
-                if (AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(directoryFile.getName())) {
-                    generationFiles.add(directoryFile);
+                final GenerationFile generationFile = parseGenerationCandidate(directoryFile);
+                if (generationFile != null) {
+                    generationFiles.add(generationFile);
                 }
                 if (directoryFile.getName().startsWith(MemoryFiles.EPOCH_LOCAL_DATA_FILE_PREFIX + attemptId)) {
                     attemptDataFiles.add(directoryFile);
@@ -160,7 +167,7 @@ public final class TimeSeriesEpochReclaim {
             if (attemptDataFiles.isEmpty()) {
                 return;
             }
-            final ReferenceSet referencedNames = collectPublishedDataFileNames(dataDirectory, generationFiles,
+            final ReferenceSet referencedNames = collectPublishedDataFileNamesParsed(dataDirectory, generationFiles,
                     existingNames, cache.getValueFixedLength(), cache.getCompressionFactory(), metadata);
             if (!referencedNames.isReliable() && referencedNames.isGenerationsPresent()) {
                 //The protection this method claims ("a commit that landed before a throwing transaction close is not
@@ -281,14 +288,15 @@ public final class TimeSeriesEpochReclaim {
             }
             final Set<String> existingNames = ILockCollectionFactory.getInstance(true)
                     .newLinkedSet(directoryFiles.length);
-            final List<File> generationFiles = new ArrayList<>(directoryFiles.length);
+            final List<GenerationFile> generationFiles = new ArrayList<>(directoryFiles.length);
             final Map<String, List<File>> filesByAttemptId = ILockCollectionFactory.getInstance(false)
                     .newLinkedMap(directoryFiles.length);
             for (final File directoryFile : directoryFiles) {
                 final String name = directoryFile.getName();
                 existingNames.add(name);
-                if (AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(name)) {
-                    generationFiles.add(directoryFile);
+                final GenerationFile generationFile = parseGenerationCandidate(directoryFile);
+                if (generationFile != null) {
+                    generationFiles.add(generationFile);
                     continue;
                 }
                 if (MemoryFiles.isEpochLocalDataFile(name)) {
@@ -309,12 +317,12 @@ public final class TimeSeriesEpochReclaim {
             final TimeSeriesUpdaterProgress progress = TimeSeriesUpdaterProgress.readUpdateProgress(
                     pending.getUpdateProgressFile());
             if (generationsToPrune) {
-                referencedNames = collectPublishedDataFileNames(dataDirectory, generationFiles, existingNames,
+                referencedNames = collectPublishedDataFileNamesParsed(dataDirectory, generationFiles, existingNames,
                         pending.getValueFixedLength(), pending.getCompressionFactory(), metadata);
                 //First the generations, so that the payload names a pruned generation was the last record of are
                 //visible to the garbage sweep in this same pass instead of surviving until the next one.
                 referencedNames = pruneThenProtectRefused(pending, progress, referencedNames, dataDirectory,
-                        directoryFiles, generationFiles.size());
+                        generationFiles);
             }
             for (final Map.Entry<String, List<File>> entry : filesByAttemptId.entrySet()) {
                 final String attemptId = entry.getKey();
@@ -329,7 +337,7 @@ public final class TimeSeriesEpochReclaim {
                     continue;
                 }
                 if (referencedNames == null) {
-                    referencedNames = collectPublishedDataFileNames(dataDirectory, generationFiles, existingNames,
+                    referencedNames = collectPublishedDataFileNamesParsed(dataDirectory, generationFiles, existingNames,
                             pending.getValueFixedLength(), pending.getCompressionFactory(), metadata);
                 }
                 if (!referencedNames.isReliable()) {
@@ -361,12 +369,13 @@ public final class TimeSeriesEpochReclaim {
      */
     private static ReferenceSet pruneThenProtectRefused(final PendingReclaim pending,
             final TimeSeriesUpdaterProgress progress, final ReferenceSet referenceSet, final File dataDirectory,
-            final File[] directoryFiles, final int generationCount) {
-        final int pruned = pruneRedundantIndexGenerations(pending, progress, referenceSet, generationCount);
+            final List<GenerationFile> generationFiles) {
+        final int pruned = pruneRedundantIndexGenerations(pending, progress, referenceSet, generationFiles.size());
         if (pruned >= referenceSet.getPrunableGenerations().size()) {
             return referenceSet;
         }
-        return withGenerationsStillOnDisk(referenceSet, directoryFiles, pending);
+        return withGenerationsStillOnDiskParsed(referenceSet, generationFiles, pending.getValueFixedLength(),
+                pending.getCompressionFactory(), pending.getHashKey());
     }
 
     /**
@@ -459,6 +468,13 @@ public final class TimeSeriesEpochReclaim {
     static ReferenceSet collectPublishedDataFileNames(final File dataDirectory, final List<File> generationFiles,
             final Set<String> existingNames, final Integer valueFixedLength,
             final ICompressionFactory compressionFactory, final MemoryFileMetadata metadata) {
+        return collectPublishedDataFileNamesParsed(dataDirectory, parseGenerationFiles(generationFiles), existingNames,
+                valueFixedLength, compressionFactory, metadata);
+    }
+
+    private static ReferenceSet collectPublishedDataFileNamesParsed(final File dataDirectory,
+            final List<GenerationFile> generationFiles, final Set<String> existingNames, final Integer valueFixedLength,
+            final ICompressionFactory compressionFactory, final MemoryFileMetadata metadata) {
         final MemoryFileMetadata resolvedMetadata = metadata != null ? metadata : new MemoryFileMetadata(dataDirectory);
         final PropertiesSnapshot snapshot = new PropertiesSnapshot(dataDirectory, resolvedMetadata);
         final Set<String> referencedNames = ILockCollectionFactory.getInstance(true).newLinkedSet();
@@ -481,17 +497,16 @@ public final class TimeSeriesEpochReclaim {
         //removal the walk can therefore justify. An older generation that still names a file nothing kept names
         //stays, which is what protects the redo case (a publish that replaces the last summary of its predecessor
         //drops that file from its own chain, so the older chain is the only remaining record of it).
-        final List<File> orderedGenerations = new ArrayList<>(generationFiles);
-        orderedGenerations.sort(Comparator.comparingInt(
-                (File f) -> AMemoryFileSummarySerializingCollection.indexNumberOf(f.getName())).reversed());
+        final List<GenerationFile> orderedGenerations = new ArrayList<>(generationFiles);
+        orderedGenerations.sort(Comparator.comparingInt(GenerationFile::getNumber).reversed());
         final long nowMillis = FDateMillis.nowMillis();
         final List<File> prunable = new ArrayList<>();
         final Set<String> newestGenerationNames = ILockCollectionFactory.getInstance(false).newLinkedSet();
         int kept = 0;
         for (int i = 0; i < orderedGenerations.size(); i++) {
-            final File generationFile = orderedGenerations.get(i);
+            final GenerationFile generationFile = orderedGenerations.get(i);
             final List<MemoryFileSummary> summaries = readIndexGenerationSummaries(valueFixedLength, compressionFactory,
-                    generationFile);
+                    generationFile.getFile());
             if (summaries == null) {
                 if (i == 0) {
                     //The newest generation is the only record of the most recent publishes - older ones cannot name
@@ -512,7 +527,7 @@ public final class TimeSeriesEpochReclaim {
                 continue;
             }
             if (i == 0 && !newestGenerationReachesTheAttestedHighWater(snapshot, summaries,
-                    AMemoryFileSummarySerializingCollection.indexNumberOf(generationFile.getName()))) {
+                    generationFile.getNumber())) {
                 //A newest generation truncated at a record boundary still parses as a valid, shorter collection, so
                 //neither of the two tiers above fires on it and the walk would name less than the store published.
                 //The store already persists the byte high-water of the chain it published on every put
@@ -556,7 +571,7 @@ public final class TimeSeriesEpochReclaim {
             final boolean tooYoungToTouch = !TimeSeriesProperties.RETAIN_OBSOLETE_EPOCHS_THRESHOLD
                     .isLessThanMillis(nowMillis - generationFile.lastModified());
             if (coveredByKept && !tooYoungToTouch) {
-                prunable.add(generationFile);
+                prunable.add(generationFile.getFile());
             } else {
                 //either it still names something the kept set does not, or a publisher may be in it: keep it, and keep
                 //naming what it names so a later sweep's coverage test sees it
@@ -603,17 +618,16 @@ public final class TimeSeriesEpochReclaim {
      * segments. And a hole inside the attested range is damage rather than a shorter chain: nothing legitimately
      * removes a generation between the base and the newest.
      */
-    private static ReferenceSet collectChainReferenceSet(final File dataDirectory, final List<File> generationFiles,
+    private static ReferenceSet collectChainReferenceSet(final File dataDirectory, final List<GenerationFile> generationFiles,
             final Set<String> existingNames, final Integer valueFixedLength, final ICompressionFactory compressionFactory,
             final int chainBase, final PropertiesSnapshot snapshot) {
         final Set<String> referencedNames = ILockCollectionFactory.getInstance(true).newLinkedSet();
-        final List<File> ordered = orderedGenerationsByNumber(generationFiles);
+        final List<GenerationFile> ordered = orderedGenerationsByNumber(generationFiles);
         if (ordered.isEmpty()) {
             return ReferenceSet.unreliable(referencedNames, "no generation is named by the attested chain base", false,
                     List.of());
         }
-        final int newestNumber = AMemoryFileSummarySerializingCollection
-                .indexNumberOf(ordered.get(ordered.size() - 1).getName());
+        final int newestNumber = ordered.get(ordered.size() - 1).getNumber();
         if (chainBase > newestNumber) {
             return ReferenceSet.unreliable(referencedNames, "the attested chain base [" + chainBase
                     + "] is above the newest generation present [" + newestNumber + "]", true, List.of());
@@ -660,6 +674,13 @@ public final class TimeSeriesEpochReclaim {
      */
     static ReferenceSet withGenerationsStillOnDisk(final ReferenceSet referenceSet, final File[] directoryFiles,
             final Integer valueFixedLength, final ICompressionFactory compressionFactory, final String hashKey) {
+        return withGenerationsStillOnDiskParsed(referenceSet, parseGenerationFiles(directoryFiles), valueFixedLength,
+                compressionFactory, hashKey);
+    }
+
+    private static ReferenceSet withGenerationsStillOnDiskParsed(final ReferenceSet referenceSet,
+            final List<GenerationFile> generationFiles, final Integer valueFixedLength,
+            final ICompressionFactory compressionFactory, final String hashKey) {
         if (!referenceSet.isReliable()) {
             return referenceSet;
         }
@@ -673,20 +694,13 @@ public final class TimeSeriesEpochReclaim {
             //No attested base means the cumulative walk ran, and that walk already parsed every generation present.
             return referenceSet;
         }
-        if (directoryFiles == null) {
-            //The directory is gone - nothing left to protect and nothing the caller could delete.
-            return referenceSet;
-        }
         final Set<String> names = referenceSet.getNames();
-        for (final File directoryFile : directoryFiles) {
-            if (!AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(directoryFile.getName())) {
-                continue;
-            }
-            if (AMemoryFileSummarySerializingCollection.indexNumberOf(directoryFile.getName()) >= chainBase) {
+        for (final GenerationFile directoryFile : generationFiles) {
+            if (directoryFile.getNumber() >= chainBase) {
                 continue;
             }
             final List<MemoryFileSummary> summaries = readIndexGenerationSummaries(valueFixedLength, compressionFactory,
-                    directoryFile);
+                    directoryFile.getFile());
             if (summaries == null) {
                 LOG.debug("Not protecting the names of unreadable superseded generation [%s] of key [%s]",
                         directoryFile.getName(), hashKey);
@@ -701,17 +715,15 @@ public final class TimeSeriesEpochReclaim {
      * The generation files of this directory in generation-number order; names that carry no generation number are not
      * generations and are dropped.
      */
-    private static List<File> orderedGenerationsByNumber(final List<File> generationFiles) {
-        final List<File> ordered = new ArrayList<>(generationFiles);
-        ordered.removeIf(f -> AMemoryFileSummarySerializingCollection.indexNumberOf(f.getName()) == Integer.MIN_VALUE);
-        ordered.sort(Comparator.comparingInt(
-                (File f) -> AMemoryFileSummarySerializingCollection.indexNumberOf(f.getName())));
+    private static List<GenerationFile> orderedGenerationsByNumber(final List<GenerationFile> generationFiles) {
+        final List<GenerationFile> ordered = new ArrayList<>(generationFiles);
+        ordered.sort(Comparator.comparingInt(GenerationFile::getNumber));
         return ordered;
     }
 
-    private static int indexOfGenerationNumber(final List<File> orderedGenerations, final int generationNumber) {
+    private static int indexOfGenerationNumber(final List<GenerationFile> orderedGenerations, final int generationNumber) {
         for (int i = 0; i < orderedGenerations.size(); i++) {
-            if (AMemoryFileSummarySerializingCollection.indexNumberOf(orderedGenerations.get(i).getName()) == generationNumber) {
+            if (orderedGenerations.get(i).getNumber() == generationNumber) {
                 return i;
             }
         }
@@ -724,22 +736,22 @@ public final class TimeSeriesEpochReclaim {
      * high-water this key attests - the same gate the cumulative walk applies to its newest view, because a chain below
      * it is not the chain the store published and pruning or reclaiming on it is the fail-open case.
      */
-    private static String addLiveChainNames(final Set<String> referencedNames, final List<File> orderedGenerations,
-            final int baseIndex, final int chainBase, final int newestNumber, final File dataDirectory,
-            final Integer valueFixedLength, final ICompressionFactory compressionFactory,
-            final PropertiesSnapshot snapshot) {
+    private static String addLiveChainNames(final Set<String> referencedNames,
+            final List<GenerationFile> orderedGenerations, final int baseIndex, final int chainBase,
+            final int newestNumber, final File dataDirectory, final Integer valueFixedLength,
+            final ICompressionFactory compressionFactory, final PropertiesSnapshot snapshot) {
         int expectedNumber = chainBase;
         List<MemoryFileSummary> newestSummaries = null;
         for (int i = baseIndex; i < orderedGenerations.size(); i++) {
-            final File generationFile = orderedGenerations.get(i);
-            final int number = AMemoryFileSummarySerializingCollection.indexNumberOf(generationFile.getName());
+            final GenerationFile generationFile = orderedGenerations.get(i);
+            final int number = generationFile.getNumber();
             if (number != expectedNumber) {
                 return "the attested chain range [" + chainBase + ".." + newestNumber + "] is missing generation ["
                         + expectedNumber + "]";
             }
             expectedNumber = number + 1;
             final List<MemoryFileSummary> summaries = readIndexGenerationSummaries(valueFixedLength,
-                    compressionFactory, generationFile);
+                    compressionFactory, generationFile.getFile());
             if (summaries == null) {
                 return "the chain member [" + generationFile.getName() + "] does not parse";
             }
@@ -760,14 +772,14 @@ public final class TimeSeriesEpochReclaim {
      * referenced even though no live reader asks for them. Reading it is one extra generation per sweep.
      */
     private static String addFallbackChainNames(final Set<String> referencedNames,
-            final List<File> orderedGenerations, final int baseIndex, final Integer valueFixedLength,
+            final List<GenerationFile> orderedGenerations, final int baseIndex, final Integer valueFixedLength,
             final ICompressionFactory compressionFactory) {
         if (baseIndex == 0) {
             return null;
         }
-        final File fallbackGeneration = orderedGenerations.get(baseIndex - 1);
+        final GenerationFile fallbackGeneration = orderedGenerations.get(baseIndex - 1);
         final List<MemoryFileSummary> fallbackSummaries = readIndexGenerationSummaries(valueFixedLength,
-                compressionFactory, fallbackGeneration);
+                compressionFactory, fallbackGeneration.getFile());
         if (fallbackSummaries == null) {
             return "the fallback generation [" + fallbackGeneration.getName() + "] does not parse";
         }
@@ -779,17 +791,18 @@ public final class TimeSeriesEpochReclaim {
      * The generations below the crash fallback: superseded snapshots, old enough that no reader is still resolving
      * them. The fallback itself is never in this list, and neither is anything at or above the base.
      */
-    private static List<File> getSupersededGenerations(final List<File> orderedGenerations, final int baseIndex) {
+    private static List<File> getSupersededGenerations(final List<GenerationFile> orderedGenerations,
+            final int baseIndex) {
         final long nowMillis = FDateMillis.nowMillis();
         final List<File> prunable = new ArrayList<>();
         for (int i = 0; i < baseIndex - 1; i++) {
-            final File generation = orderedGenerations.get(i);
+            final GenerationFile generation = orderedGenerations.get(i);
             if (!TimeSeriesProperties.RETAIN_OBSOLETE_EPOCHS_THRESHOLD.isLessThanMillis(
                     nowMillis - generation.lastModified())) {
                 //younger than the retention threshold: a reader may still be resolving it
                 continue;
             }
-            prunable.add(generation);
+            prunable.add(generation.getFile());
         }
         return prunable;
     }
@@ -876,6 +889,76 @@ public final class TimeSeriesEpochReclaim {
             this.signature = signature;
             this.reportedAtNanos = reportedAtNanos;
         }
+    }
+
+    /**
+     * One generation candidate parsed once for a whole reclaim walk; ordering and chain steps read the cached number.
+     */
+    static final class GenerationFile {
+        private final File file;
+        private final int number;
+
+        private GenerationFile(final File file, final int number) {
+            this.file = file;
+            this.number = number;
+        }
+
+        File getFile() {
+            return file;
+        }
+
+        int getNumber() {
+            return number;
+        }
+
+        String getName() {
+            return file.getName();
+        }
+
+        long lastModified() {
+            return file.lastModified();
+        }
+    }
+
+    static void setGenerationParseTrace(final AtomicInteger trace) {
+        generationParseTrace = trace;
+    }
+
+    private static GenerationFile parseGenerationCandidate(final File file) {
+        if (!AMemoryFileSummarySerializingCollection.isIndexGenerationCandidateFileName(file.getName())) {
+            return null;
+        }
+        final int number = AMemoryFileSummarySerializingCollection.indexNumberOf(file.getName());
+        if (number == Integer.MIN_VALUE) {
+            return null;
+        }
+        final AtomicInteger trace = generationParseTrace;
+        if (trace != null) {
+            trace.incrementAndGet();
+        }
+        return new GenerationFile(file, number);
+    }
+
+    static List<GenerationFile> parseGenerationFiles(final File[] files) {
+        final List<GenerationFile> parsed = new ArrayList<>(files.length);
+        for (final File file : files) {
+            final GenerationFile generation = parseGenerationCandidate(file);
+            if (generation != null) {
+                parsed.add(generation);
+            }
+        }
+        return parsed;
+    }
+
+    static List<GenerationFile> parseGenerationFiles(final List<File> files) {
+        final List<GenerationFile> parsed = new ArrayList<>(files.size());
+        for (final File file : files) {
+            final GenerationFile generation = parseGenerationCandidate(file);
+            if (generation != null) {
+                parsed.add(generation);
+            }
+        }
+        return parsed;
     }
 
     private static void addSummaryNames(final Set<String> names, final List<MemoryFileSummary> summaries) {

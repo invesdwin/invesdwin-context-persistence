@@ -137,9 +137,20 @@ public final class FileBufferCache {
         if (!result.isUsed() || !result.claimPoolList()) {
             return;
         }
-        final ArrayList arrayList = result.getList();
+        final ArrayList arrayList = result.getListForPooling();
         arrayList.clear();
         LIST_POOL.returnObject(arrayList);
+    }
+
+    /**
+     * Atomically acquires one owner reference on an array result for a consumer cache. Returns false when the result
+     * already reached zero or its list was pooled, so callers must reload instead of resurrecting it.
+     */
+    public static boolean acquireResultOwnerReference(final IFileBufferCacheResult result) {
+        if (result instanceof ArrayFileBufferCacheResult) {
+            return ((ArrayFileBufferCacheResult) result).acquireReference();
+        }
+        return true;
     }
 
     private static SoftReference resultCache_load(final ResultCacheKey key) throws Exception {

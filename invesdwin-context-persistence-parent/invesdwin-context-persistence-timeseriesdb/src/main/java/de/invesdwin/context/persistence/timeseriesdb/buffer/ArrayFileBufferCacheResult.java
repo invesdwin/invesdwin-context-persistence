@@ -26,6 +26,7 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
 
     private final ArrayList<V> list;
     private final AtomicBoolean listPooled = new AtomicBoolean(false);
+    private final Object referenceLock = new Object();
 
     public ArrayFileBufferCacheResult(final TextDescription name, final ArrayList<V> list) {
         super(name, new SynchronizedArrayListCloseableIterable<>(new ArrayListCloseableIterable<>(list)));
@@ -58,12 +59,28 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
     }
 
     /**
+     * Acquires one temporary usage reference under the reference guard, refusing a result whose count already reached
+     * zero or whose list was pooled instead of resurrecting it.
+     */
+    boolean acquireReference() {
+        synchronized (referenceLock) {
+            if (listPooled.get() || getRefCount().get() <= 0) {
+                return false;
+            }
+            getRefCount().incrementAndGet();
+            return true;
+        }
+    }
+
+    /**
      * Releases one reference (a cache owner or a closed iterator usage reference) and returns the list to the pool when
      * the count reaches zero and the result had been used.
      */
     public void releaseReference() {
-        if (getRefCount().decrementAndGet() == 0) {
-            FileBufferCache.poolResultIfUnused(this);
+        synchronized (referenceLock) {
+            if (getRefCount().decrementAndGet() == 0) {
+                FileBufferCache.poolResultIfUnused(this);
+            }
         }
     }
 
@@ -71,177 +88,264 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
         return listPooled.compareAndSet(false, true);
     }
 
+    /**
+     * Manual unprotected borrow of the backing list for legacy callers; a pooled list can still be cleared by a cache
+     * owner, so new code must use {@link #addToList(List)} or an iterator which acquires a usage reference.
+     */
     public ArrayList<V> getList() {
+        return list;
+    }
+
+    ArrayList<V> getListForPooling() {
         return list;
     }
 
     @Override
     public void addToList(final List<V> toList) {
-        toList.addAll(list);
+        if (!acquireReference()) {
+            return;
+        }
+        try {
+            toList.addAll(list);
+        } finally {
+            releaseReference();
+        }
     }
 
     @Override
     public ICloseableIterator<V> iterator(final Function<V, FDate> extractEndTime, final FDate low, final FDate high) {
-        if (list.isEmpty()) {
+        if (!acquireReference()) {
             return EmptyCloseableIterator.getInstance();
         }
-        final int lowIndex = determineLowIndex(extractEndTime, low);
-        final int lastIndex = list.size() - 1;
-        if (lowIndex > lastIndex) {
-            return EmptyCloseableIterator.getInstance();
-        }
-        final int highIndex = determineHighIndex(extractEndTime, high, lastIndex);
-        if (highIndex < 0) {
-            return EmptyCloseableIterator.getInstance();
-        }
-        if (lowIndex > highIndex) {
-            return EmptyCloseableIterator.getInstance();
-        }
-        if (lowIndex == highIndex) {
-            if (low != null) {
-                final FDate lowIndexTime = extractEndTime.apply(list.get(lowIndex));
-                if (lowIndexTime.isBeforeNotNullSafe(low)) {
-                    return EmptyCloseableIterator.getInstance();
+        try {
+            if (list.isEmpty()) {
+                return emptyIterator();
+            }
+            final int lowIndex = determineLowIndex(extractEndTime, low);
+            final int lastIndex = list.size() - 1;
+            if (lowIndex > lastIndex) {
+                return emptyIterator();
+            }
+            final int highIndex = determineHighIndex(extractEndTime, high, lastIndex);
+            if (highIndex < 0) {
+                return emptyIterator();
+            }
+            if (lowIndex > highIndex) {
+                return emptyIterator();
+            }
+            if (lowIndex == highIndex) {
+                if (low != null) {
+                    final FDate lowIndexTime = extractEndTime.apply(list.get(lowIndex));
+                    if (lowIndexTime.isBeforeNotNullSafe(low)) {
+                        return emptyIterator();
+                    }
+                }
+                if (high != null) {
+                    final FDate highIndexTime = extractEndTime.apply(list.get(highIndex));
+                    if (highIndexTime.isAfterNotNullSafe(high)) {
+                        return emptyIterator();
+                    }
                 }
             }
-            if (high != null) {
-                final FDate highIndexTime = extractEndTime.apply(list.get(highIndex));
-                if (highIndexTime.isAfterNotNullSafe(high)) {
-                    return EmptyCloseableIterator.getInstance();
-                }
-            }
+            markUsed();
+            final ICloseableIterator<V> delegate = getDelegate().iterator(lowIndex, highIndex);
+            return new ResultReferenceCloseableIterator<V>(this, delegate);
+        } catch (final Throwable t) {
+            releaseReference();
+            throw t;
         }
-        final ICloseableIterator<V> delegate = getDelegate().iterator(lowIndex, highIndex);
-        return new ResultReferenceCloseableIterator<V>(this, delegate);
     }
 
     @Override
     public ICloseableIterator<V> reverseIterator(final Function<V, FDate> extractEndTime, final FDate high,
             final FDate low) {
-        if (list.isEmpty()) {
+        if (!acquireReference()) {
             return EmptyCloseableIterator.getInstance();
         }
-        final int lowIndex = determineLowIndex(extractEndTime, low);
-        final int lastIndex = list.size() - 1;
-        if (lowIndex > lastIndex) {
-            return EmptyCloseableIterator.getInstance();
-        }
-        final int highIndex = determineHighIndex(extractEndTime, high, lastIndex);
-        if (highIndex < 0) {
-            return EmptyCloseableIterator.getInstance();
-        }
-        if (lowIndex > highIndex) {
-            return EmptyCloseableIterator.getInstance();
-        }
-        if (lowIndex == highIndex) {
-            if (low != null) {
-                final FDate lowIndexTime = extractEndTime.apply(list.get(lowIndex));
-                if (lowIndexTime.isBeforeNotNullSafe(low)) {
-                    return EmptyCloseableIterator.getInstance();
+        try {
+            if (list.isEmpty()) {
+                return emptyIterator();
+            }
+            final int lowIndex = determineLowIndex(extractEndTime, low);
+            final int lastIndex = list.size() - 1;
+            if (lowIndex > lastIndex) {
+                return emptyIterator();
+            }
+            final int highIndex = determineHighIndex(extractEndTime, high, lastIndex);
+            if (highIndex < 0) {
+                return emptyIterator();
+            }
+            if (lowIndex > highIndex) {
+                return emptyIterator();
+            }
+            if (lowIndex == highIndex) {
+                if (low != null) {
+                    final FDate lowIndexTime = extractEndTime.apply(list.get(lowIndex));
+                    if (lowIndexTime.isBeforeNotNullSafe(low)) {
+                        return emptyIterator();
+                    }
+                }
+                if (high != null) {
+                    final FDate highIndexTime = extractEndTime.apply(list.get(highIndex));
+                    if (highIndexTime.isAfterNotNullSafe(high)) {
+                        return emptyIterator();
+                    }
                 }
             }
-            if (high != null) {
-                final FDate highIndexTime = extractEndTime.apply(list.get(highIndex));
-                if (highIndexTime.isAfterNotNullSafe(high)) {
-                    return EmptyCloseableIterator.getInstance();
-                }
-            }
+            markUsed();
+            final ICloseableIterator<V> delegate = getDelegate().reverseIterator(highIndex, lowIndex);
+            return new ResultReferenceCloseableIterator<V>(this, delegate);
+        } catch (final Throwable t) {
+            releaseReference();
+            throw t;
         }
-        final ICloseableIterator<V> delegate = getDelegate().reverseIterator(highIndex, lowIndex);
-        return new ResultReferenceCloseableIterator<V>(this, delegate);
+    }
+
+    private ICloseableIterator<V> emptyIterator() {
+        releaseReference();
+        return EmptyCloseableIterator.getInstance();
     }
 
     @Override
     public V getLatestValue(final Function<V, FDate> extractEndTime, final FDate key) {
-        final int lastIndex = list.size() - 1;
-        final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
-        if (highIndex < 0) {
+        if (!acquireReference()) {
             return null;
         }
-        return list.get(highIndex);
+        try {
+            final int lastIndex = list.size() - 1;
+            final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
+            if (highIndex < 0) {
+                return null;
+            }
+            return list.get(highIndex);
+        } finally {
+            releaseReference();
+        }
     }
 
     @Override
     public V getLatestValueOrFallback(final Function<V, FDate> extractEndTime, final FDate key) {
-        final int lastIndex = list.size() - 1;
-        final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
-        if (highIndex < 0) {
-            if (list.isEmpty()) {
-                return null;
-            } else {
-                return list.get(0);
-            }
+        if (!acquireReference()) {
+            return null;
         }
-        return list.get(highIndex);
+        try {
+            final int lastIndex = list.size() - 1;
+            final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
+            if (highIndex < 0) {
+                if (list.isEmpty()) {
+                    return null;
+                } else {
+                    return list.get(0);
+                }
+            }
+            return list.get(highIndex);
+        } finally {
+            releaseReference();
+        }
     }
 
     @Override
     public int getLatestValueIndex(final Function<V, FDate> extractEndTime, final FDate key) {
-        final int lastIndex = list.size() - 1;
-        final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
-        if (highIndex < 0) {
+        if (!acquireReference()) {
             return -1;
         }
-        return highIndex;
+        try {
+            final int lastIndex = list.size() - 1;
+            final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
+            if (highIndex < 0) {
+                return -1;
+            }
+            return highIndex;
+        } finally {
+            releaseReference();
+        }
     }
 
     @Override
     public int getLatestValueIndexOrFallback(final Function<V, FDate> extractEndTime, final FDate key) {
-        final int lastIndex = list.size() - 1;
-        final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
-        if (highIndex < 0) {
-            if (list.isEmpty()) {
-                return -1;
-            } else {
-                return 0;
-            }
+        if (!acquireReference()) {
+            return -1;
         }
-        return highIndex;
+        try {
+            final int lastIndex = list.size() - 1;
+            final int highIndex = determineHighIndex(extractEndTime, key, lastIndex);
+            if (highIndex < 0) {
+                if (list.isEmpty()) {
+                    return -1;
+                } else {
+                    return 0;
+                }
+            }
+            return highIndex;
+        } finally {
+            releaseReference();
+        }
     }
 
     @Override
     public V getLatestValue(final int index) {
-        if (index < 0) {
+        if (!acquireReference()) {
             return null;
         }
-        if (index >= list.size()) {
-            return null;
+        try {
+            if (index < 0) {
+                return null;
+            }
+            if (index >= list.size()) {
+                return null;
+            }
+            return list.get(index);
+        } finally {
+            releaseReference();
         }
-        return list.get(index);
     }
 
     @Override
     public V getLatestValueOrFallback(final int index) {
-        if (index < 0) {
-            if (list.isEmpty()) {
-                return null;
-            } else {
-                return list.get(0);
-            }
+        if (!acquireReference()) {
+            return null;
         }
-        if (index >= list.size()) {
-            if (list.isEmpty()) {
-                return null;
-            } else {
-                return list.get(list.size() - 1);
+        try {
+            if (index < 0) {
+                if (list.isEmpty()) {
+                    return null;
+                } else {
+                    return list.get(0);
+                }
             }
+            if (index >= list.size()) {
+                if (list.isEmpty()) {
+                    return null;
+                } else {
+                    return list.get(list.size() - 1);
+                }
+            }
+            return list.get(index);
+        } finally {
+            releaseReference();
         }
-        return list.get(index);
     }
 
     @Override
     public int size(final Function<V, FDate> extractEndTime, final FDate from, final FDate to) {
-        final int toIndex = getLatestValueIndex(extractEndTime, to);
-        if (toIndex < 0) {
+        if (!acquireReference()) {
             return 0;
         }
-        int fromIndex = Integers.max(0, getLatestValueIndex(extractEndTime, from));
-        final V fromValue = getLatestValue(fromIndex);
-        final FDate fromValueKey = extractEndTime.apply(fromValue);
-        if (fromValueKey.isBeforeNotNullSafe(from)) {
-            fromIndex++;
+        try {
+            final int toIndex = getLatestValueIndex(extractEndTime, to);
+            if (toIndex < 0) {
+                return 0;
+            }
+            int fromIndex = Integers.max(0, getLatestValueIndex(extractEndTime, from));
+            final V fromValue = getLatestValue(fromIndex);
+            final FDate fromValueKey = extractEndTime.apply(fromValue);
+            if (fromValueKey.isBeforeNotNullSafe(from)) {
+                fromIndex++;
+            }
+            return toIndex - fromIndex + 1;
+        } finally {
+            releaseReference();
         }
-        return toIndex - fromIndex + 1;
     }
 
     private int determineLowIndex(final Function<V, FDate> extractEndTime, final FDate low) {
@@ -293,8 +397,6 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
                 final ICloseableIterator<V> delegate) {
             this.result = result;
             this.delegate = delegate;
-            result.markUsed();
-            result.getRefCount().incrementAndGet();
         }
 
         @Override

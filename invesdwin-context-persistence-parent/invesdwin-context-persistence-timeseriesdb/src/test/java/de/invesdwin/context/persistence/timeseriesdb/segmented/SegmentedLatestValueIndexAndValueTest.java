@@ -1,6 +1,7 @@
 package de.invesdwin.context.persistence.timeseriesdb.segmented;
 
 import java.io.File;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -8,6 +9,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.junit.jupiter.api.Test;
+
+import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 
 import de.invesdwin.context.ContextProperties;
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCache;
@@ -26,6 +30,7 @@ import de.invesdwin.util.concurrent.lock.Locks;
 import de.invesdwin.util.concurrent.lock.trace.EnabledLockTrace;
 import de.invesdwin.util.concurrent.lock.trace.ILockTrace;
 import de.invesdwin.util.lang.Files;
+import de.invesdwin.util.lang.reflection.Reflections;
 import de.invesdwin.util.marshallers.serde.ISerde;
 import de.invesdwin.util.marshallers.serde.basic.FDateSerde;
 import de.invesdwin.util.time.date.FDate;
@@ -204,6 +209,54 @@ public class SegmentedLatestValueIndexAndValueTest extends ATest {
             }
         } finally {
             Locks.setDefaultLockTrace(previousTrace);
+        }
+    }
+
+    /**
+     * Combined lookup performs exactly one result-cache lookup and one cache load per candidate segment, and the cache
+     * configuration keeps values weakly referenced so a collected entry is evicted (not kept strongly forever).
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    @Test
+    public void combinedLookupCountsOneResultLookupAndResultCacheKeepsWeakValues() throws Exception {
+        final IndexedDB db = newIndexedDB("resultCacheStats");
+        try {
+            final ASegmentedTimeSeriesLookupStorageCache<String, FDate> cache = db.getSegmentedLookupTableCache(KEY);
+            final TimeRange segment2016 = db.segmentOf(KEY, 2016);
+            initSegment(db, cache, KEY, segment2016, daysOfMonth(2016, 1, 1, 10));
+            final SegmentedKey<String> key2016 = new SegmentedKey<>(KEY, segment2016);
+            final TimeSeriesLookupStorageCache<SegmentedKey<String>, FDate> cacheInner = db.getSegmentedTable()
+                    .getLookupTableCache(key2016);
+            cacheInner.clearCaches();
+            cacheInner.resetResultCacheCounters();
+            final CacheStats before = cacheInner.getResultCacheStats();
+            final IndexedValue<FDate> result = cacheInner.getLatestValueIndexAndValue(
+                    FDateBuilder.newDate(2016, 1, 6, 12, 0));
+            Assertions.assertThat(result.getIndex()).isEqualTo(5L);
+            Assertions.assertThat(result.getValue()).isEqualTo(FDateBuilder.newDate(2016, 1, 6));
+            final CacheStats after = cacheInner.getResultCacheStats();
+            Assertions.assertThat(after.loadCount() - before.loadCount())
+                    .as("one candidate result load per combined lookup")
+                    .isEqualTo(1L);
+            Assertions.assertThat(cacheInner.getResultCacheLoadCount()).isEqualTo(1);
+            Assertions.assertThat(cacheInner.getResultCacheLookupCount())
+                    .as("two getResultCached invocations would perform a second pinned lookup")
+                    .isEqualTo(1);
+
+            final LoadingCache<Object, Object> resultCache = (LoadingCache<Object, Object>) Reflections
+                    .getFieldValue(cacheInner, "resultCache");
+            Assertions.assertThat(resultCache.asMap()).isNotEmpty();
+            final Object innerCache = Reflections.getFieldValue(resultCache, "cache");
+            Assertions.assertThat(innerCache).isNotNull();
+            final Object nodeFactory = Reflections.getFieldValue(innerCache, "nodeFactory");
+            Assertions.assertThat(nodeFactory).isNotNull();
+            final Method weakValuesMethod = nodeFactory.getClass().getMethod("weakValues");
+            weakValuesMethod.setAccessible(true);
+            Assertions.assertThat((Boolean) weakValuesMethod.invoke(nodeFactory))
+                    .as("resultCache must be configured with weakValues")
+                    .isTrue();
+        } finally {
+            db.close();
         }
     }
 

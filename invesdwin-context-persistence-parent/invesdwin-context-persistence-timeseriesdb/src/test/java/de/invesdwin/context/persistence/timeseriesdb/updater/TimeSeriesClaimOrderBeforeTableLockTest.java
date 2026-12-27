@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -29,6 +30,7 @@ import de.invesdwin.util.collections.list.Lists;
 import de.invesdwin.util.concurrent.graph.WaitForGraph;
 import de.invesdwin.util.concurrent.lock.Locks;
 import de.invesdwin.util.concurrent.lock.file.HeartbeatFileChannelLock;
+import de.invesdwin.util.concurrent.loop.LoopInterruptedCheck;
 import de.invesdwin.util.concurrent.lock.readwrite.IReentrantReadWriteLock;
 import de.invesdwin.util.error.Throwables;
 import de.invesdwin.util.lang.Files;
@@ -209,6 +211,90 @@ public class TimeSeriesClaimOrderBeforeTableLockTest extends ATest {
             //the factory is JVM-static: leaving THROW armed would change every later cell in this fork
             Locks.setCycleDetectingPolicy(Policies.DISABLED);
         }
+    }
+
+    /**
+     * The remote-claim polling loop samples the local claim-file predicate exactly once per polling iteration, and the
+     * cycle-diagnostic/clock branch reuses that iteration value instead of re-reading the claim file.
+     */
+    @Test
+    public void claimFilePredicateEvaluatedOncePerPollingIteration() throws Exception {
+        final ATimeSeriesDB<String, FDate> table = newTable("claimEvaluationCount");
+        final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
+        final File updateLockFile = new File(lookup.getUpdateProgressFile().getAbsolutePath() + ".lock");
+        final AtomicInteger evaluations = new AtomicInteger();
+        final AtomicInteger iterations = new AtomicInteger();
+        ATimeSeriesUpdater.setClaimEvaluationTrace(evaluations);
+        ATimeSeriesUpdater.setClaimIterationTrace(iterations);
+        try (HeartbeatFileChannelLock foreignClaim = new HeartbeatFileChannelLock(updateLockFile)) {
+            Assertions.checkTrue(foreignClaim.tryLock(), "the fixture must hold the foreign update claim");
+            final ATimeSeriesUpdater<String, FDate> updater = newUpdaterWithFastPoll(table, KEY,
+                    WrapperCloseableIterable.maybeWrap(newValues(1, 4)), false);
+            Throwable failure = null;
+            try {
+                updater.update().close();
+            } catch (final Throwable t) {
+                failure = t;
+            }
+            Assertions.checkNotNull(failure, "the claim owner must refuse the foreign demand retryably");
+            Assertions.checkTrue(failure.getClass().getSimpleName().contains("RetryLater"),
+                    "expected retry-later refusal, got: " + failure);
+            Assertions.assertThat(iterations.get()).as("poll loop must have iterated").isGreaterThan(0);
+            Assertions.assertThat(evaluations.get())
+                    .as("one claim-file evaluation per polling iteration, including the clock-triggered refusal")
+                    .isEqualTo(iterations.get());
+        } finally {
+            ATimeSeriesUpdater.setClaimEvaluationTrace(null);
+            ATimeSeriesUpdater.setClaimIterationTrace(null);
+        }
+    }
+
+    private ATimeSeriesUpdater<String, FDate> newUpdaterWithFastPoll(final ATimeSeriesDB<String, FDate> table,
+            final String key, final ICloseableIterable<? extends FDate> source, final boolean parallel) {
+        return new ATimeSeriesUpdater<String, FDate>(key, table) {
+
+            @Override
+            protected LoopInterruptedCheck newLoopInterruptedCheck() {
+                return new LoopInterruptedCheck(new Duration(1, FTimeUnit.MILLISECONDS));
+            }
+
+            @Override
+            protected ICloseableIterable<? extends FDate> getSource(final FDate updateFrom) {
+                return source;
+            }
+
+            @Override
+            protected boolean shouldWriteInParallel() {
+                return parallel;
+            }
+
+            @Override
+            protected void onUpdateStarted(final FDate updateStart) {}
+
+            @Override
+            protected void onUpdateFinished() {}
+
+            @Override
+            protected FDate extractStartTime(final FDate element) {
+                return element;
+            }
+
+            @Override
+            protected FDate extractEndTime(final FDate element) {
+                return element;
+            }
+
+            @Override
+            protected void onElement(final ITimeSeriesUpdateProgress relativeProgress, final long relativeCount) {}
+
+            @Override
+            protected void onFlush(final ITimeSeriesUpdateProgress relativeProgress, final long flushIndex) {}
+
+            @Override
+            public Percent getProgress(final FDate minTime, final FDate maxTime) {
+                return null;
+            }
+        };
     }
 
     private static List<MemoryFileSummary> readPublishedSummaries(

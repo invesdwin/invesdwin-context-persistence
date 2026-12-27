@@ -52,8 +52,47 @@ import de.invesdwin.util.time.date.FDateBuilder;
 public class VersionedTimeSeriesMemoryFileLookupTableTest extends ATest {
 
     private static final String KEY = "generationClaimKey";
-
     private File baseDirectory;
+
+    /**
+     * Candidate filtering validates digits and the non-negative int range up front, so malformed names are neither
+     * listed as generations nor resolved by the table, and the negative int boundary sentinel never enters the list.
+     */
+    @Test
+    public void malformedGenerationCandidatesAreRejectedAndExcludedFromListContract() throws Exception {
+        final ATimeSeriesDB<String, FDate> table = newTable("generationMalformed");
+        final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
+        final File directory = lookup.getDirectoryHashKeyVersionMemory().getDirectoryHashKeyVersionDataShared();
+        Files.forceMkdir(directory);
+
+        final String[] accepted = new String[] { "0_memory.index", "7_memory.index" };
+        final String[] malformed = new String[] { "foo_memory.index", "-_memory.index", "2147483648_memory.index",
+                "-2147483648_memory.index" };
+        Files.writeStringToFile(new File(directory, accepted[0]), "x", Charsets.defaultCharset());
+        Files.writeStringToFile(new File(directory, accepted[1]), "x", Charsets.defaultCharset());
+        for (final String name : malformed) {
+            Files.writeStringToFile(new File(directory, name), "x", Charsets.defaultCharset());
+            Assertions.assertThat(AMemoryFileSummarySerializingCollection.isIndexGenerationCandidateFileName(name))
+                    .as("malformed candidate [%s] must be rejected before parsing", name)
+                    .isFalse();
+            Assertions.assertThat(AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(name))
+                    .as("malformed name [%s] is not a generation", name)
+                    .isFalse();
+        }
+        for (final String name : accepted) {
+            Assertions.assertThat(AMemoryFileSummarySerializingCollection.isIndexGenerationCandidateFileName(name))
+                    .isTrue();
+        }
+
+        final File[] listed = VersionedTimeSeriesMemoryFileLookupTable.listIndexGenerations(directory);
+        Assertions.assertThat(listed).as("the documented list returns only valid generation names").hasSize(2);
+        for (final File file : listed) {
+            Assertions.assertThat(file.getName()).isIn(accepted);
+        }
+        final VersionedTimeSeriesMemoryFileLookupTable<FDate> tableForResolution = new VersionedTimeSeriesMemoryFileLookupTable<>(
+                lookup, directory, 0);
+        Assertions.assertThat(tableForResolution.getCurrentIndexNumber()).isEqualTo(7);
+    }
 
     @Override
     public void setUp() throws Exception {

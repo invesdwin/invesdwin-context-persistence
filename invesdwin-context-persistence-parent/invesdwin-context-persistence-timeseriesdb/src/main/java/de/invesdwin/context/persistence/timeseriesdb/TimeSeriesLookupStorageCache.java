@@ -22,6 +22,7 @@ import org.apache.commons.lang3.SerializationException;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 
 import de.invesdwin.context.integration.compression.DisabledCompressionFactory;
 import de.invesdwin.context.integration.compression.ICompressionFactory;
@@ -205,6 +206,9 @@ public class TimeSeriesLookupStorageCache<K, V> {
             null);
     private final Log log = new Log(this);
     private final LoadingCache<ResultCacheKey, IFileBufferCacheResult<V>> resultCache;
+    private int resultCacheLoadCount;
+    private int resultCacheLookupCount;
+    private Runnable resultCacheLoadedHook;
     private final ITimeSeriesDirectoryHashKey directoryHashKey;
     private final TimeSeriesDirectoryHashKeyVersionData directoryHashKeyVersionMemory;
 
@@ -230,6 +234,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
         this.batchFlushInterval = batchFlushInterval;
         this.resultCache = Caffeine.newBuilder()
                 .maximumSize(TimeSeriesProperties.FILE_BUFFER_CACHE_MIN_SEGMENTS_COUNT)
+                .recordStats()
                 /*
                  * evict more aggressively than the file buffer cache so that file buffer cache results are kept alive
                  * longer to keep the really hot segments longer in memory
@@ -246,14 +251,45 @@ public class TimeSeriesLookupStorageCache<K, V> {
         return batchFlushInterval;
     }
 
+    public CacheStats getResultCacheStats() {
+        return resultCache.stats();
+    }
+
+    public int getResultCacheLoadCount() {
+        return resultCacheLoadCount;
+    }
+
+    public int getResultCacheLookupCount() {
+        return resultCacheLookupCount;
+    }
+
+    public void resetResultCacheCounters() {
+        resultCacheLoadCount = 0;
+        resultCacheLookupCount = 0;
+    }
+
+    void setResultCacheLoadedHook(final Runnable resultCacheLoadedHook) {
+        this.resultCacheLoadedHook = resultCacheLoadedHook;
+    }
+
     private IFileBufferCacheResult<V> resultCache_load(final ResultCacheKey key) throws Exception {
-        final IFileBufferCacheResult<V> result = FileBufferCache.getResult(hashKey, key.getSummary(), key.getSource());
-        if (result instanceof ArrayFileBufferCacheResult) {
-            //this per-key result cache is one cache owner; its removal releases the ownership reference
-            final ArrayFileBufferCacheResult<?> cResult = (ArrayFileBufferCacheResult<?>) result;
-            cResult.getRefCount().incrementAndGet();
+        resultCacheLoadCount++;
+        final Runnable hook = resultCacheLoadedHook;
+        boolean hookRun = false;
+        for (int attempt = 0; attempt < 16; attempt++) {
+            final IFileBufferCacheResult<V> result = FileBufferCache.getResult(hashKey, key.getSummary(),
+                    key.getSource());
+            if (!hookRun && hook != null) {
+                hookRun = true;
+                hook.run();
+            }
+            if (FileBufferCache.acquireResultOwnerReference(result)) {
+                return result;
+            }
         }
-        return result;
+        throw new RetryLaterRuntimeException(
+                "Unable to acquire a live owner reference for the per-key result cache of [" + hashKey
+                        + "] after repeated concurrent removals");
     }
 
     private void resultCache_onRemoval(final ResultCacheKey key, final IFileBufferCacheResult<V> value,
@@ -590,6 +626,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
 
     private IFileBufferCacheResult<V> getResultCached(final String method, final MemoryFileSummary summary,
             final ILock readLock) {
+        resultCacheLookupCount++;
         //        return FileBufferCache.getResult(hashKey, summary, newResult(method, summary, readLock));
         return resultCache.get(new ResultCacheKey(this, method, summary, readLock));
     }

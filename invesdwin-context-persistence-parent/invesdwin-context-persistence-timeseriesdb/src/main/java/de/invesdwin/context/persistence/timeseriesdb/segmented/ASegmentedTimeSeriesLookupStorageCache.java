@@ -1200,13 +1200,16 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
     private static final class SegmentCountSnapshot {
         private final int resetIndex;
+        private final long statusRevision;
         private final List<SegmentCountEntry> entries;
         private final Map<TimeRange, SegmentCountEntry> byRange;
         private final long completeValueCount;
 
-        private SegmentCountSnapshot(final int resetIndex, final List<SegmentCountEntry> entries,
-                final Map<TimeRange, SegmentCountEntry> byRange, final long completeValueCount) {
+        private SegmentCountSnapshot(final int resetIndex, final long statusRevision,
+                final List<SegmentCountEntry> entries, final Map<TimeRange, SegmentCountEntry> byRange,
+                final long completeValueCount) {
             this.resetIndex = resetIndex;
+            this.statusRevision = statusRevision;
             this.entries = entries;
             this.byRange = byRange;
             this.completeValueCount = completeValueCount;
@@ -1214,6 +1217,10 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
         private int getResetIndex() {
             return resetIndex;
+        }
+
+        private long getStatusRevision() {
+            return statusRevision;
         }
 
         private List<SegmentCountEntry> getEntries() {
@@ -1445,31 +1452,37 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
     private SegmentCountSnapshot getSegmentCountSnapshot() {
         int epoch = lastResetIndex.get();
+        long statusRevision = segmentStatusTable.getRevision();
         SegmentCountSnapshot snapshot = segmentCountSnapshot;
-        if (snapshot != null && snapshot.getResetIndex() == epoch) {
+        if (snapshot != null && snapshot.getResetIndex() == epoch
+                && snapshot.getStatusRevision() == statusRevision) {
             return snapshot;
         }
         synchronized (segmentCountSnapshotLock) {
+            statusRevision = segmentStatusTable.getRevision();
             snapshot = segmentCountSnapshot;
-            if (snapshot != null && snapshot.getResetIndex() == epoch) {
+            if (snapshot != null && snapshot.getResetIndex() == epoch
+                    && snapshot.getStatusRevision() == statusRevision) {
                 return snapshot;
             }
             //A snapshot built while an update/delete moved the reset generation is discarded and rebuilt so a completed,
-            //deleted or reset segment is never served from a mixed scan; the epoch check after the walk closes the window
-            //between a concurrent clear and the cache publication.
+            //deleted or reset segment is never served from a mixed scan; the epoch and status revision checks after
+            //the walk close the window between a concurrent clear/external status change and cache publication.
             while (true) {
-                final SegmentCountSnapshot rebuilt = newSegmentCountSnapshot(epoch);
+                final SegmentCountSnapshot rebuilt = newSegmentCountSnapshot(epoch, statusRevision);
                 final int observedEpoch = lastResetIndex.get();
-                if (observedEpoch == epoch) {
+                final long observedStatusRevision = segmentStatusTable.getRevision();
+                if (observedEpoch == epoch && observedStatusRevision == statusRevision) {
                     segmentCountSnapshot = rebuilt;
                     return rebuilt;
                 }
                 epoch = observedEpoch;
+                statusRevision = observedStatusRevision;
             }
         }
     }
 
-    private SegmentCountSnapshot newSegmentCountSnapshot(final int resetIndex) {
+    private SegmentCountSnapshot newSegmentCountSnapshot(final int resetIndex, final long statusRevision) {
         final List<SegmentCountEntry> entries = new ArrayList<>();
         final Map<TimeRange, SegmentCountEntry> byRange = ILockCollectionFactory.getInstance(false).newMap();
         long precedingCompleteValueCount = 0L;
@@ -1496,7 +1509,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 }
             }
         }
-        return new SegmentCountSnapshot(resetIndex, entries, byRange, precedingCompleteValueCount);
+        return new SegmentCountSnapshot(resetIndex, statusRevision, entries, byRange, precedingCompleteValueCount);
     }
 
     public V getPreviousValue(final FDate date, final int shiftBackUnits) {

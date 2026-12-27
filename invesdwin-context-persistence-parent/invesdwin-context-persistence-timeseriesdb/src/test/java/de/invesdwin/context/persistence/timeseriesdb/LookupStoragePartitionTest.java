@@ -215,8 +215,8 @@ public class LookupStoragePartitionTest extends ATest {
             } finally {
                 first.close();
             }
-            final String resetKeyA = "latestValueLookupTable_A.reset";
-            final String resetKeyB = "latestValueLookupTable_B.reset";
+            final String resetKeyA = "reset/latestValueLookupTable_A.reset";
+            final String resetKeyB = "reset/latestValueLookupTable_B.reset";
             final FDate sharedA = directory.getStoragePropertiesShared().getDateOptional(resetKeyA);
             final FDate perNodeA = directory.getStoragePropertiesPerNode().getDateOptional(resetKeyA);
             final FDate sharedB = directory.getStoragePropertiesShared().getDateOptional(resetKeyB);
@@ -258,6 +258,199 @@ public class LookupStoragePartitionTest extends ATest {
                 Files.deleteQuietly(perNodeDirectory);
             }
         }
+    }
+
+    /**
+     * A corrupted per-node reset marker is reconciled to the shared timestamp, so the second open resets once and the
+     * third open neither deletes nor reloads the partition; the untouched key keeps its persisted partition.
+     */
+    @Test
+    public void corruptedPerNodeResetMarkerReconcilesAndThirdOpenDoesNotResetAgain() throws Exception {
+        final PersistentMapType[] mapTypes = new PersistentMapType[] { PersistentMapType.DISK_MEDIUM,
+                PersistentMapType.DISK_FAST };
+        final FDate d1 = FDateBuilder.newDate(2024, 3, 1);
+        for (final PersistentMapType mapType : mapTypes) {
+            final File sharedDirectory = new File(baseDirectory, mapType.name() + "-corrupt-shared");
+            final File perNodeDirectory = new File(baseDirectory, mapType.name() + "-corrupt-per-node");
+            Files.deleteQuietly(sharedDirectory);
+            Files.deleteQuietly(perNodeDirectory);
+            Files.forceMkdir(sharedDirectory);
+            Files.forceMkdir(perNodeDirectory);
+            final ITimeSeriesBaseDirectory base = new TimeSeriesBaseDirectory(sharedDirectory, perNodeDirectory);
+            final TimeSeriesDirectory openingDirectory = new TimeSeriesDirectory(base, "lookup");
+            final Map<String, AtomicInteger> calls = newCalls();
+            final TimeSeriesStorage first = newStorage(mapType, openingDirectory);
+            final String resetKeyA;
+            final String resetKeyB;
+            try {
+                assertValue("A1", latest(first, "A", d1, "A1", calls));
+                assertValue("B1", latest(first, "B", d1, "B1", calls));
+                resetKeyA = resetKey(first, "latestValueLookupTable", "A");
+                resetKeyB = resetKey(first, "latestValueLookupTable", "B");
+            } finally {
+                first.close();
+            }
+            final FDate sharedA = openingDirectory.getStoragePropertiesShared().getDateOptional(resetKeyA);
+            final FDate sharedB = openingDirectory.getStoragePropertiesShared().getDateOptional(resetKeyB);
+            Assertions.checkNotNull(sharedA, "A shared reset marker is persisted");
+            Assertions.checkNotNull(sharedB, "B shared reset marker is persisted");
+            //corrupt only the per-node marker property file of A (nested under reset/)
+            final File perNodePropertiesDirectory = new File(new File(perNodeDirectory, "lookup"),
+                    "storageProperties");
+            final File corruptedProperty = new File(perNodePropertiesDirectory, resetKeyA + ".property");
+            Assertions.checkTrue(corruptedProperty.exists(),
+                    "the per-node reset property file must exist at " + corruptedProperty);
+            Files.writeStringToFile(corruptedProperty, "corrupted-reset-marker", Charsets.defaultCharset());
+
+            final TimeSeriesDirectory secondDirectory = new TimeSeriesDirectory(base, "lookup");
+            final TimeSeriesStorage second = newStorage(mapType, secondDirectory);
+            try {
+                callsReset(calls);
+                assertValue("A1", latest(second, "A", d1, "A1", calls));
+                assertValue("B1", latest(second, "B", d1, "B1", calls));
+                Assertions.assertThat(calls.get("A1").get())
+                        .as(mapType.name() + " corrupted per-node marker forces one A reload")
+                        .isEqualTo(1);
+                Assertions.assertThat(calls.get("B1").get()).as(mapType.name() + " B stays untouched").isZero();
+                final FDate sharedAfter = secondDirectory.getStoragePropertiesShared().getDateOptional(resetKeyA);
+                final FDate perNodeAfter = secondDirectory.getStoragePropertiesPerNode().getDateOptional(resetKeyA);
+                Assertions.assertThat(sharedAfter).isNotNull();
+                Assertions.assertThat(perNodeAfter).as(mapType.name() + " recovered per-node marker reconciled")
+                        .isEqualTo(sharedAfter);
+            } finally {
+                second.close();
+            }
+            final TimeSeriesDirectory thirdDirectory = new TimeSeriesDirectory(base, "lookup");
+            final TimeSeriesStorage third = newStorage(mapType, thirdDirectory);
+            try {
+                callsReset(calls);
+                assertValue("A1", latest(third, "A", d1, "A1", calls));
+                assertValue("B1", latest(third, "B", d1, "B1", calls));
+                Assertions.assertThat(calls.get("A1").get())
+                        .as(mapType.name() + " third open must not reset A again")
+                        .isZero();
+                Assertions.assertThat(calls.get("B1").get()).as(mapType.name() + " B cache reload").isZero();
+                Assertions.assertThat(thirdDirectory.getStoragePropertiesPerNode().getDateOptional(resetKeyA))
+                        .isEqualTo(thirdDirectory.getStoragePropertiesShared().getDateOptional(resetKeyA));
+            } finally {
+                third.close();
+                Files.deleteQuietly(sharedDirectory);
+                Files.deleteQuietly(perNodeDirectory);
+            }
+        }
+    }
+
+    /**
+     * Long normalized hash keys (240 ASCII characters) receive bounded, digest-suffixed partition table names so no
+     * persistent map path component exceeds NAME_MAX, and distinct keys still keep separate partitions and reset markers.
+     */
+    @Test
+    public void longHashKeysCreateBoundedUniquePersistentPartitions() throws Exception {
+        final File caseDirectory = new File(baseDirectory, "long-partition");
+        Files.deleteQuietly(caseDirectory);
+        Files.forceMkdir(caseDirectory);
+        final ITimeSeriesBaseDirectory base = new TimeSeriesBaseDirectory(caseDirectory);
+        final TimeSeriesDirectory directory = new TimeSeriesDirectory(base, "lookup");
+        final TimeSeriesStorage storage = newStorage(PersistentMapType.DISK_FAST, directory);
+        final String longKeyA = "k".repeat(240);
+        final String longKeyB = "j".repeat(240);
+        final FDate d1 = FDateBuilder.newDate(2024, 4, 1);
+        final Map<String, AtomicInteger> calls = newCalls();
+        try {
+            final String tableLatestA = storage.partitionTableName("latestValueLookupTable",
+                    Files.normalizeFileName(longKeyA));
+            final String tableLatestB = storage.partitionTableName("latestValueLookupTable",
+                    Files.normalizeFileName(longKeyB));
+            Assertions.assertThat(tableLatestA.length()).isLessThanOrEqualTo(234);
+            Assertions.assertThat(tableLatestB.length()).isLessThanOrEqualTo(234);
+            Assertions.checkFalse(tableLatestA.equals(tableLatestB),
+                    "distinct long keys must keep distinct bounded table names");
+            assertValue("A1", latest(storage, longKeyA, d1, "A1", calls));
+            assertValue("B1", latest(storage, longKeyB, d1, "B1", calls));
+            assertValue("AP1", previous(storage, longKeyA, d1, "AP1", calls));
+            assertValue("BP1", previous(storage, longKeyB, d1, "BP1", calls));
+            assertValue("AN1", next(storage, longKeyA, d1, "AN1", calls));
+            assertValue("BN1", next(storage, longKeyB, d1, "BN1", calls));
+            final String resetLatestA = resetKey(storage, "latestValueLookupTable", longKeyA);
+            final String resetLatestB = resetKey(storage, "latestValueLookupTable", longKeyB);
+            Assertions.assertThat(directory.getStoragePropertiesShared().getDateOptional(resetLatestA))
+                    .isNotNull();
+            Assertions.assertThat(directory.getStoragePropertiesShared().getDateOptional(resetLatestB))
+                    .isNotNull();
+            Assertions.assertThat(directory.getStoragePropertiesPerNode().getDateOptional(resetLatestA))
+                    .isEqualTo(directory.getStoragePropertiesShared().getDateOptional(resetLatestA));
+            storage.deleteRange_latestValueLookupTable(longKeyA);
+            storage.deleteRange_previousValueLookupTable(longKeyA);
+            storage.deleteRange_nextValueLookupTable(longKeyA);
+            callsReset(calls);
+            assertValue("A1", latest(storage, longKeyA, d1, "A1", calls));
+            assertValue("B1", latest(storage, longKeyB, d1, "B1", calls));
+            Assertions.assertThat(calls.get("A1").get()).isEqualTo(1);
+            Assertions.assertThat(calls.get("B1").get()).isEqualTo(0);
+        } finally {
+            storage.close();
+        }
+        final TimeSeriesDirectory reopenedDirectory = new TimeSeriesDirectory(base, "lookup");
+        final TimeSeriesStorage reopened = newStorage(PersistentMapType.DISK_FAST, reopenedDirectory);
+        try {
+            callsReset(calls);
+            assertValue("A1", latest(reopened, longKeyA, d1, "A1", calls));
+            assertValue("B1", latest(reopened, longKeyB, d1, "B1", calls));
+            Assertions.assertThat(calls.get("A1").get()).as("reopened long-key A partition stays persisted").isZero();
+            Assertions.assertThat(calls.get("B1").get()).isZero();
+        } finally {
+            reopened.close();
+            Files.deleteQuietly(caseDirectory);
+        }
+    }
+
+    /**
+     * Per-partition reset markers live under one nested reset/ directory, so sequential partition creation changes the
+     * top-level properties directory at most once; the root entry count stays bounded instead of growing as 3N flat
+     * property files (which made every AtomicFilesProperties lookup rescan all previously written markers).
+     */
+    @Test
+    public void sequentialPartitionMarkersKeepPropertiesRootEntriesBounded() throws Exception {
+        final File sharedDirectory = new File(baseDirectory, "marker-root-shared");
+        final File perNodeDirectory = new File(baseDirectory, "marker-root-per-node");
+        Files.deleteQuietly(sharedDirectory);
+        Files.deleteQuietly(perNodeDirectory);
+        Files.forceMkdir(sharedDirectory);
+        Files.forceMkdir(perNodeDirectory);
+        final ITimeSeriesBaseDirectory base = new TimeSeriesBaseDirectory(sharedDirectory, perNodeDirectory);
+        final TimeSeriesDirectory directory = new TimeSeriesDirectory(base, "lookup");
+        final TimeSeriesStorage storage = newStorage(PersistentMapType.ON_HEAP, directory);
+        final Map<String, AtomicInteger> calls = newCalls();
+        final int partitionCount = 400;
+        final File sharedRoot = new File(new File(sharedDirectory, "lookup"), "storageProperties");
+        final File perNodeRoot = new File(new File(perNodeDirectory, "lookup"), "storageProperties");
+        try {
+            for (int i = 0; i < partitionCount; i++) {
+                final String key = "partitionMarkerKey_" + i;
+                final FDate date = FDateBuilder.newDate(2024, 5, 1).addDays(i % 28);
+                assertValue("A1", latest(storage, key, date, "A1", calls));
+                calls.get("A1").set(0);
+            }
+            Assertions.assertThat(sharedRoot.listFiles().length)
+                    .as("shared properties root holds the reset subdirectory, not 3N marker files")
+                    .isLessThanOrEqualTo(4);
+            Assertions.assertThat(perNodeRoot.listFiles().length)
+                    .as("per-node properties root holds the reset subdirectory, not 3N marker files")
+                    .isLessThanOrEqualTo(4);
+            Assertions.checkTrue(new File(sharedRoot, "reset").isDirectory(),
+                    "reset markers must be nested below the reset subdirectory");
+            Assertions.assertThat(new File(sharedRoot, "reset").listFiles().length)
+                    .isGreaterThanOrEqualTo(partitionCount);
+        } finally {
+            storage.close();
+            Files.deleteQuietly(sharedDirectory);
+            Files.deleteQuietly(perNodeDirectory);
+        }
+    }
+
+    private static String resetKey(final TimeSeriesStorage storage, final String tablePrefix, final String hashKey) {
+        final String tableName = storage.partitionTableName(tablePrefix, Files.normalizeFileName(hashKey));
+        return "reset/" + tableName + ".reset";
     }
 
     private TimeSeriesStorage newStorage(final IPersistentMapType mapType, final TimeSeriesDirectory directory) {
