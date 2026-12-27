@@ -745,9 +745,27 @@ public class TimeSeriesLookupStorageCache<K, V> {
         clearCaches();
     }
 
+    /**
+     * Full reset: the payload entries in FileBufferCache and the per-key result cache are dropped along with all
+     * metadata/lookup state. Call on deleteAll/deleteRange, or after a publish that rewrote the chain or replaced its tail
+     * record (the payload summaries those cached entries name are then gone).
+     */
     public void clearCaches() {
         FileBufferCache.remove(hashKey);
         resultCache.invalidateAll();
+        invalidateMetadataAndLookups();
+    }
+
+    /**
+     * Invalidation after an append-only delta publish: the summaries already cached in FileBufferCache and this cache's
+     * resultCache stay valid under their unchanged keys, so only the range/key list, boundary values, size, positional
+     * lookup caches and the lookup table delegate are cleared and the new generation becomes visible.
+     */
+    public void clearCachesAfterAppend() {
+        invalidateMetadataAndLookups();
+    }
+
+    private void invalidateMetadataAndLookups() {
         cachedAllRangeKeys.set(null);
         cachedFirstValue = null;
         cachedLastValue = null;

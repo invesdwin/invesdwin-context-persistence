@@ -100,7 +100,8 @@ public class VersionedTimeSeriesMemoryFileLookupTable<V> implements ITimeSeriesM
     }
 
     @Override
-    public synchronized void put(final ICloseableIterator<MemoryFileSummary> summaries) {
+    public synchronized boolean put(final ICloseableIterator<MemoryFileSummary> summaries) {
+        boolean rewroteChain = false;
         try {
             final File newIndexFile = claimNextGenerationFile();
             final int newIndexNumber = AMemoryFileSummarySerializingCollection.indexNumberOf(newIndexFile.getName());
@@ -128,6 +129,7 @@ public class VersionedTimeSeriesMemoryFileLookupTable<V> implements ITimeSeriesM
                     chainWrite = writeChain(newCollection, properties, metadata, newIndexNumber, rewriteChain,
                             attestedChainBase, firstIncoming, summaries);
                 }
+                rewroteChain = chainWrite.rewriteChain;
 
                 // Flush the final remaining item to the new file
                 if (chainWrite.lastWritten != null) {
@@ -154,6 +156,7 @@ public class VersionedTimeSeriesMemoryFileLookupTable<V> implements ITimeSeriesM
 
             currentIndexFile = newIndexFile;
             currentIndexNumber.set(newIndexNumber);
+            return rewroteChain;
         } catch (final RuntimeException e) {
             final FileAlreadyExistsException claimRefused = Throwables.getCauseByType(e,
                     FileAlreadyExistsException.class);
