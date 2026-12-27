@@ -128,6 +128,11 @@ public final class TimeSeriesEpochReclaim {
      */
     public static void reclaimAbortedAttemptEpoch(final TimeSeriesLookupStorageCache<?, ?> cache,
             final String attemptId) {
+        reclaimAbortedAttemptEpoch(cache, attemptId, null);
+    }
+
+    static void reclaimAbortedAttemptEpoch(final TimeSeriesLookupStorageCache<?, ?> cache, final String attemptId,
+            final MemoryFileMetadata metadata) {
         if (attemptId == null) {
             //the attempt failed before its update transaction was created: nothing attempt local to reclaim
             return;
@@ -156,7 +161,7 @@ public final class TimeSeriesEpochReclaim {
                 return;
             }
             final ReferenceSet referencedNames = collectPublishedDataFileNames(dataDirectory, generationFiles,
-                    existingNames, cache.getValueFixedLength(), cache.getCompressionFactory());
+                    existingNames, cache.getValueFixedLength(), cache.getCompressionFactory(), metadata);
             if (!referencedNames.isReliable() && referencedNames.isGenerationsPresent()) {
                 //The protection this method claims ("a commit that landed before a throwing transaction close is not
                 //undone") IS the reference set, so an incomplete one must stop the delete rather than permit it.
@@ -179,7 +184,12 @@ public final class TimeSeriesEpochReclaim {
      * caller that must have the garbage gone before it returns (and for the tests).
      */
     public static void reclaimObsoleteEpochs(final TimeSeriesLookupStorageCache<?, ?> cache) {
-        reclaimObsoleteEpochs(newPendingReclaim(cache));
+        reclaimObsoleteEpochs(cache, null);
+    }
+
+    static void reclaimObsoleteEpochs(final TimeSeriesLookupStorageCache<?, ?> cache,
+            final MemoryFileMetadata metadata) {
+        reclaimObsoleteEpochs(newPendingReclaim(cache), metadata);
     }
 
     /**
@@ -251,6 +261,10 @@ public final class TimeSeriesEpochReclaim {
     }
 
     private static void reclaimObsoleteEpochs(final PendingReclaim pending) {
+        reclaimObsoleteEpochs(pending, null);
+    }
+
+    private static void reclaimObsoleteEpochs(final PendingReclaim pending, final MemoryFileMetadata metadata) {
         try {
             final File dataDirectory = pending.getDataDirectory();
             //ONE listing for the whole directory, bucketed in memory: the attempt garbage grouped by the attempt id it
@@ -296,11 +310,11 @@ public final class TimeSeriesEpochReclaim {
                     pending.getUpdateProgressFile());
             if (generationsToPrune) {
                 referencedNames = collectPublishedDataFileNames(dataDirectory, generationFiles, existingNames,
-                        pending.getValueFixedLength(), pending.getCompressionFactory());
+                        pending.getValueFixedLength(), pending.getCompressionFactory(), metadata);
                 //First the generations, so that the payload names a pruned generation was the last record of are
                 //visible to the garbage sweep in this same pass instead of surviving until the next one.
                 referencedNames = pruneThenProtectRefused(pending, progress, referencedNames, dataDirectory,
-                        generationFiles.size());
+                        directoryFiles, generationFiles.size());
             }
             for (final Map.Entry<String, List<File>> entry : filesByAttemptId.entrySet()) {
                 final String attemptId = entry.getKey();
@@ -316,7 +330,7 @@ public final class TimeSeriesEpochReclaim {
                 }
                 if (referencedNames == null) {
                     referencedNames = collectPublishedDataFileNames(dataDirectory, generationFiles, existingNames,
-                            pending.getValueFixedLength(), pending.getCompressionFactory());
+                            pending.getValueFixedLength(), pending.getCompressionFactory(), metadata);
                 }
                 if (!referencedNames.isReliable()) {
                     //Fail closed here rather than best-effort: the reference set is the ONLY evidence of what the
@@ -347,12 +361,12 @@ public final class TimeSeriesEpochReclaim {
      */
     private static ReferenceSet pruneThenProtectRefused(final PendingReclaim pending,
             final TimeSeriesUpdaterProgress progress, final ReferenceSet referenceSet, final File dataDirectory,
-            final int generationCount) {
+            final File[] directoryFiles, final int generationCount) {
         final int pruned = pruneRedundantIndexGenerations(pending, progress, referenceSet, generationCount);
         if (pruned >= referenceSet.getPrunableGenerations().size()) {
             return referenceSet;
         }
-        return withGenerationsStillOnDisk(referenceSet, dataDirectory, pending);
+        return withGenerationsStillOnDisk(referenceSet, directoryFiles, pending);
     }
 
     /**
@@ -422,22 +436,6 @@ public final class TimeSeriesEpochReclaim {
         return end > start ? fileName.substring(start, end) : null;
     }
 
-    /**
-     * The attempt local data files of the version's data directory, all of them when attemptId is null and only the
-     * ones of that attempt otherwise (exact 'memory_&lt;attemptId&gt;' prefix match, which covers '.data',
-     * '.data.&lt;offset&gt;' and the '_incomplete_' variants of that attempt and can never hit another attempt's
-     * files).
-     */
-    private static File[] listAttemptDataFiles(final File dataDirectory, final String attemptId) {
-        final File[] files = dataDirectory.listFiles((dir, name) -> {
-            if (attemptId != null) {
-                return name.startsWith(MemoryFiles.EPOCH_LOCAL_DATA_FILE_PREFIX + attemptId);
-            } else {
-                return MemoryFiles.isEpochLocalDataFile(name);
-            }
-        });
-        return files != null ? files : new File[0];
-    }
 
     /**
      * The data file names that every '&lt;N&gt;_memory.index' generation still present in the version's data
@@ -450,20 +448,33 @@ public final class TimeSeriesEpochReclaim {
     private static ReferenceSet collectPublishedDataFileNames(final File dataDirectory,
             final List<File> generationFiles, final Set<String> existingNames, final Integer valueFixedLength,
             final ICompressionFactory compressionFactory) {
+        return collectPublishedDataFileNames(dataDirectory, generationFiles, existingNames, valueFixedLength,
+                compressionFactory, null);
+    }
+
+    /**
+     * Package-visible entry with an explicit metadata fixture so a counter subclass can observe how many property
+     * wrappers one directory walk creates; production callers always use the new-metadata overload above.
+     */
+    static ReferenceSet collectPublishedDataFileNames(final File dataDirectory, final List<File> generationFiles,
+            final Set<String> existingNames, final Integer valueFixedLength,
+            final ICompressionFactory compressionFactory, final MemoryFileMetadata metadata) {
+        final MemoryFileMetadata resolvedMetadata = metadata != null ? metadata : new MemoryFileMetadata(dataDirectory);
+        final PropertiesSnapshot snapshot = new PropertiesSnapshot(dataDirectory, resolvedMetadata);
         final Set<String> referencedNames = ILockCollectionFactory.getInstance(true).newLinkedSet();
         if (generationFiles.isEmpty()) {
             //An index-less directory whose payload still carries attempt ids is damage or a build that writes another
             //layout; either way "names nothing" must not become "delete everything".
             return ReferenceSet.unreliable(referencedNames, "no '"
                     + AMemoryFileSummarySerializingCollection.MEMORY_INDEX_FILE_NAME + "' generation is present",
-                    false, List.of());
+                    false, List.of()).withSnapshot(snapshot);
         }
-        final int chainBase = readAttestedChainBase(dataDirectory);
+        final int chainBase = readAttestedChainBase(snapshot);
         if (chainBase >= 0) {
             //The delta layout: the live chain is a contiguous generation range, so reading that range once IS a
             //complete name set and everything below the base is a superseded snapshot.
-            return collectChainReferenceSet(dataDirectory, generationFiles, valueFixedLength, compressionFactory,
-                    chainBase);
+            return collectChainReferenceSet(dataDirectory, generationFiles, existingNames, valueFixedLength,
+                    compressionFactory, chainBase, snapshot).withSnapshot(snapshot);
         }
         //Walked newest generation first, so that 'referencedNames' is always the name set of what the sweep KEEPS: an
         //older generation whose names are already in it adds nothing the store needs, and it is the one entry whose
@@ -486,7 +497,7 @@ public final class TimeSeriesEpochReclaim {
                     //The newest generation is the only record of the most recent publishes - older ones cannot name
                     //what the newest has not written yet - so losing it makes the set incomplete rather than smaller.
                     return ReferenceSet.unreliable(referencedNames, "the newest generation ["
-                            + generationFile.getName() + "] does not parse", true, prunable);
+                            + generationFile.getName() + "] does not parse", true, prunable).withSnapshot(snapshot);
                 }
                 //An unreadable OLDER generation is tolerable for the name set because every publish streams the
                 //previous chain into the new file, so the newest view carries the older generations' file names; only
@@ -500,7 +511,7 @@ public final class TimeSeriesEpochReclaim {
                 kept++;
                 continue;
             }
-            if (i == 0 && !newestGenerationReachesTheAttestedHighWater(dataDirectory, summaries,
+            if (i == 0 && !newestGenerationReachesTheAttestedHighWater(snapshot, summaries,
                     AMemoryFileSummarySerializingCollection.indexNumberOf(generationFile.getName()))) {
                 //A newest generation truncated at a record boundary still parses as a valid, shorter collection, so
                 //neither of the two tiers above fires on it and the walk would name less than the store published.
@@ -511,7 +522,8 @@ public final class TimeSeriesEpochReclaim {
                 //in pruneRedundantIndexGenerations cannot carry it: that path returns early when nothing was prunable,
                 //which is the normal outcome here (measured: 1,512 mismatches, 0 "Not pruning" lines).
                 return ReferenceSet.unreliable(referencedNames, "the newest generation ["
-                        + generationFile.getName() + "] does not reach the attested byte high-water", true, prunable);
+                        + generationFile.getName() + "] does not reach the attested byte high-water", true, prunable)
+                        .withSnapshot(snapshot);
             }
             if (kept < INDEX_GENERATIONS_KEEP_FLOOR) {
                 addSummaryNames(referencedNames, summaries);
@@ -552,13 +564,13 @@ public final class TimeSeriesEpochReclaim {
                 kept++;
             }
         }
-        if (referencedNames.isEmpty() && hasPublishedBytesWithoutIndex(dataDirectory)) {
+        if (referencedNames.isEmpty() && hasPublishedBytesWithoutIndex(existingNames)) {
             //Published payload that no index names is damage (a truncated newest generation that still parses as an
             //empty collection, or a build writing another layout), and deleting on that reading is the fail-open case.
             return ReferenceSet.unreliable(referencedNames,
-                    "no generation names any of the published data files present", true, List.of());
+                    "no generation names any of the published data files present", true, List.of()).withSnapshot(snapshot);
         }
-        return ReferenceSet.reliable(referencedNames, prunable);
+        return ReferenceSet.reliable(referencedNames, prunable).withSnapshot(snapshot);
     }
 
     /**
@@ -566,12 +578,11 @@ public final class TimeSeriesEpochReclaim {
      * none - which is a store still on the cumulative layout, and also the answer when the attestation cannot be read,
      * because the cumulative walk is the conservative one (it keeps anything it cannot prove redundant).
      */
-    private static int readAttestedChainBase(final File dataDirectory) {
-        final MemoryFileMetadata metadata = new MemoryFileMetadata(dataDirectory);
-        try (ICloseableProperties properties = metadata.getProperties()) {
-            return metadata.getChainBase(properties);
+    private static int readAttestedChainBase(final PropertiesSnapshot snapshot) {
+        try {
+            return snapshot.getChainBase();
         } catch (final Throwable t) {
-            LOG.warn("The chain attestation of data directory [%s] cannot be read: %s", dataDirectory,
+            LOG.warn("The chain attestation of data directory [%s] cannot be read: %s", snapshot.getDataDirectory(),
                     Throwables.concatMessages(t));
             return MemoryFileMetadata.MISSING_CHAIN_BASE;
         }
@@ -593,7 +604,8 @@ public final class TimeSeriesEpochReclaim {
      * removes a generation between the base and the newest.
      */
     private static ReferenceSet collectChainReferenceSet(final File dataDirectory, final List<File> generationFiles,
-            final Integer valueFixedLength, final ICompressionFactory compressionFactory, final int chainBase) {
+            final Set<String> existingNames, final Integer valueFixedLength, final ICompressionFactory compressionFactory,
+            final int chainBase, final PropertiesSnapshot snapshot) {
         final Set<String> referencedNames = ILockCollectionFactory.getInstance(true).newLinkedSet();
         final List<File> ordered = orderedGenerationsByNumber(generationFiles);
         if (ordered.isEmpty()) {
@@ -612,7 +624,7 @@ public final class TimeSeriesEpochReclaim {
                     + newestNumber + "] is missing generation [" + chainBase + "]", true, List.of());
         }
         final String liveChainFailure = addLiveChainNames(referencedNames, ordered, baseIndex, chainBase, newestNumber,
-                dataDirectory, valueFixedLength, compressionFactory);
+                dataDirectory, valueFixedLength, compressionFactory, snapshot);
         if (liveChainFailure != null) {
             return ReferenceSet.unreliable(referencedNames, liveChainFailure, true, List.of());
         }
@@ -621,7 +633,7 @@ public final class TimeSeriesEpochReclaim {
         if (fallbackFailure != null) {
             return ReferenceSet.unreliable(referencedNames, fallbackFailure, true, List.of());
         }
-        if (referencedNames.isEmpty() && hasPublishedBytesWithoutIndex(dataDirectory)) {
+        if (referencedNames.isEmpty() && hasPublishedBytesWithoutIndex(existingNames)) {
             return ReferenceSet.unreliable(referencedNames,
                     "no generation names any of the published data files present", true, List.of());
         }
@@ -636,17 +648,31 @@ public final class TimeSeriesEpochReclaim {
      * unreadable member below the base is tolerated rather than fatal, the same tier the delta walk already tolerates
      * in collectChainReferenceSet - blocking on it would stall the reclaim of genuinely un-named garbage forever.
      */
-    private static ReferenceSet withGenerationsStillOnDisk(final ReferenceSet referenceSet, final File dataDirectory,
-            final PendingReclaim pending) {
+    private static ReferenceSet withGenerationsStillOnDisk(final ReferenceSet referenceSet,
+            final File[] directoryFiles, final PendingReclaim pending) {
+        return withGenerationsStillOnDisk(referenceSet, directoryFiles, pending.getValueFixedLength(),
+                pending.getCompressionFactory(), pending.getHashKey());
+    }
+
+    /**
+     * Package-visible overload sharing the directory listing snapshot and the reference set's property snapshot so the
+     * prune-refused walk neither re-lists the directory nor creates a second memory.properties wrapper.
+     */
+    static ReferenceSet withGenerationsStillOnDisk(final ReferenceSet referenceSet, final File[] directoryFiles,
+            final Integer valueFixedLength, final ICompressionFactory compressionFactory, final String hashKey) {
         if (!referenceSet.isReliable()) {
             return referenceSet;
         }
-        final int chainBase = readAttestedChainBase(dataDirectory);
+        final PropertiesSnapshot snapshot = referenceSet.getPropertiesSnapshot();
+        if (snapshot == null) {
+            //No attested base means the cumulative walk ran, and that walk already parsed every generation present.
+            return referenceSet;
+        }
+        final int chainBase = readAttestedChainBase(snapshot);
         if (chainBase < 0) {
             //No attested base means the cumulative walk ran, and that walk already parsed every generation present.
             return referenceSet;
         }
-        final File[] directoryFiles = dataDirectory.listFiles();
         if (directoryFiles == null) {
             //The directory is gone - nothing left to protect and nothing the caller could delete.
             return referenceSet;
@@ -659,11 +685,11 @@ public final class TimeSeriesEpochReclaim {
             if (AMemoryFileSummarySerializingCollection.indexNumberOf(directoryFile.getName()) >= chainBase) {
                 continue;
             }
-            final List<MemoryFileSummary> summaries = readIndexGenerationSummaries(pending.getValueFixedLength(),
-                    pending.getCompressionFactory(), directoryFile);
+            final List<MemoryFileSummary> summaries = readIndexGenerationSummaries(valueFixedLength, compressionFactory,
+                    directoryFile);
             if (summaries == null) {
                 LOG.debug("Not protecting the names of unreadable superseded generation [%s] of key [%s]",
-                        directoryFile.getName(), pending.getHashKey());
+                        directoryFile.getName(), hashKey);
                 continue;
             }
             addSummaryNames(names, summaries);
@@ -700,7 +726,8 @@ public final class TimeSeriesEpochReclaim {
      */
     private static String addLiveChainNames(final Set<String> referencedNames, final List<File> orderedGenerations,
             final int baseIndex, final int chainBase, final int newestNumber, final File dataDirectory,
-            final Integer valueFixedLength, final ICompressionFactory compressionFactory) {
+            final Integer valueFixedLength, final ICompressionFactory compressionFactory,
+            final PropertiesSnapshot snapshot) {
         int expectedNumber = chainBase;
         List<MemoryFileSummary> newestSummaries = null;
         for (int i = baseIndex; i < orderedGenerations.size(); i++) {
@@ -719,7 +746,7 @@ public final class TimeSeriesEpochReclaim {
             addSummaryNames(referencedNames, summaries);
             newestSummaries = summaries;
         }
-        if (newestSummaries != null && !newestGenerationReachesTheAttestedHighWater(dataDirectory, newestSummaries,
+        if (newestSummaries != null && !newestGenerationReachesTheAttestedHighWater(snapshot, newestSummaries,
                 newestNumber)) {
             return "the chain [" + chainBase + ".." + newestNumber + "] does not reach the attested byte high-water";
         }
@@ -790,16 +817,16 @@ public final class TimeSeriesEpochReclaim {
      * short sequence of lines ending when the chain catches up with the attestation; a directory stuck at the same pair
      * of numbers across passes is the case worth seeing again, and it is not repeated either.
      */
-    private static boolean newestGenerationReachesTheAttestedHighWater(final File dataDirectory,
+    private static boolean newestGenerationReachesTheAttestedHighWater(final PropertiesSnapshot snapshot,
             final List<MemoryFileSummary> summaries, final int generationNumber) {
-        final MemoryFileMetadata metadata = new MemoryFileMetadata(dataDirectory);
-        try (ICloseableProperties properties = metadata.getProperties()) {
-            final long attestedHighWater = metadata.getExpectedMemoryFileSize(properties);
+        final File dataDirectory = snapshot.getDataDirectory();
+        try {
+            final long attestedHighWater = snapshot.getExpectedMemoryFileSize();
             if (attestedHighWater == MemoryFileMetadata.MISSING_EXPECTED_MEMORY_FILE_SIZE) {
                 HIGH_WATER_MISMATCH_REPORTED.remove(dataDirectory);
                 return true;
             }
-            final Integer attestedGeneration = metadata.getExpectedMemoryFileGeneration(properties);
+            final Integer attestedGeneration = snapshot.getExpectedMemoryFileGeneration();
             if (attestedGeneration != null && attestedGeneration.intValue() != generationNumber) {
                 //the crash-window pairing: this attestation describes a generation that is not the one being walked
                 HIGH_WATER_MISMATCH_REPORTED.remove(dataDirectory);
@@ -861,9 +888,10 @@ public final class TimeSeriesEpochReclaim {
      * True when the directory holds attempt local data files that are not the incomplete marker of an interrupted
      * write - i.e. bytes a publish is supposed to have named somewhere.
      */
-    private static boolean hasPublishedBytesWithoutIndex(final File dataDirectory) {
-        for (final File attemptDataFile : listAttemptDataFiles(dataDirectory, null)) {
-            if (!attemptDataFile.getName().contains(MemoryFiles.INCOMPLETE_MEMORY_FILE_MARKER)) {
+    private static boolean hasPublishedBytesWithoutIndex(final Set<String> existingNames) {
+        for (final String name : existingNames) {
+            if (MemoryFiles.isEpochLocalDataFile(name)
+                    && !name.contains(MemoryFiles.INCOMPLETE_MEMORY_FILE_MARKER)) {
                 return true;
             }
         }
@@ -876,8 +904,9 @@ public final class TimeSeriesEpochReclaim {
      * delete only on a complete picture; on an incomplete one it leaves the directory alone and the next completed
      * attempt re-submits it, which delays reclaim without risking payload.
      */
-    private static final class ReferenceSet {
+    static final class ReferenceSet {
 
+        private PropertiesSnapshot propertiesSnapshot;
         private final Set<String> names;
         private final boolean reliable;
         private final String unreliableReason;
@@ -906,11 +935,11 @@ public final class TimeSeriesEpochReclaim {
             return names;
         }
 
-        private boolean isReliable() {
+        boolean isReliable() {
             return reliable;
         }
 
-        private String getUnreliableReason() {
+        String getUnreliableReason() {
             return unreliableReason;
         }
 
@@ -928,6 +957,50 @@ public final class TimeSeriesEpochReclaim {
          */
         private List<File> getPrunableGenerations() {
             return prunableGenerations;
+        }
+
+        private ReferenceSet withSnapshot(final PropertiesSnapshot snapshot) {
+            this.propertiesSnapshot = snapshot;
+            return this;
+        }
+
+        private PropertiesSnapshot getPropertiesSnapshot() {
+            return propertiesSnapshot;
+        }
+    }
+
+    /**
+     * One MemoryFileMetadata/TransactionalFileProperties wrapper per directory walk. TransactionalFileProperties loads
+     * memory.properties lazily on first access and caches the loaded snapshot for the life of this wrapper, so the
+     * chain base, attested generation and byte high-water all read the same coherent picture instead of re-reading a
+     * concurrently replaced file through independent wrappers.
+     */
+    private static final class PropertiesSnapshot {
+        private final File dataDirectory;
+        private final MemoryFileMetadata metadata;
+        private final ICloseableProperties properties;
+
+        private PropertiesSnapshot(final File dataDirectory, final MemoryFileMetadata metadata) {
+            this.dataDirectory = dataDirectory;
+            this.metadata = metadata;
+            this.properties = metadata.getProperties();
+        }
+
+        private File getDataDirectory() {
+            return dataDirectory;
+        }
+
+
+        private int getChainBase() {
+            return metadata.getChainBase(properties);
+        }
+
+        private long getExpectedMemoryFileSize() {
+            return metadata.getExpectedMemoryFileSize(properties);
+        }
+
+        private Integer getExpectedMemoryFileGeneration() {
+            return metadata.getExpectedMemoryFileGeneration(properties);
         }
     }
 

@@ -9,6 +9,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -24,6 +25,7 @@ import de.invesdwin.context.persistence.timeseriesdb.directory.base.TimeSeriesBa
 import de.invesdwin.context.persistence.timeseriesdb.storage.memory.MemoryFileSummary;
 import de.invesdwin.context.persistence.timeseriesdb.storage.memory.MemoryFileSummarySerde;
 import de.invesdwin.context.system.properties.ICloseableProperties;
+import de.invesdwin.context.system.properties.IProperties;
 import de.invesdwin.context.test.ATest;
 import de.invesdwin.util.assertions.Assertions;
 import de.invesdwin.util.collections.iterable.ICloseableIterator;
@@ -353,6 +355,66 @@ public class VersionedTimeSeriesMemoryFileLookupTableTest extends ATest {
         Assertions.assertThat(healed).as("the healed chain is the same chain without the lost delta")
                 .hasSize(before.size() - 1)
                 .isEqualTo(before.subList(0, before.size() - 1));
+    }
+
+    /**
+     * The publish and the range walk each read memory.properties through one TransactionalFileProperties snapshot wrapper:
+     * the publish reuses that one wrapper across its two upload phases (byte high-water/generation before the generation
+     * rename, chain base/tail after), and the range walk creates one metadata wrapper instead of resolving it twice.
+     * Old code created two lazy-loading wrappers in put and fetched metadata twice in range.
+     */
+    @Test
+    public void testOnePropertiesSnapshotWrapperPerPublishAndRangeWalk() throws Exception {
+        final ATimeSeriesDB<String, FDate> table = newTable("propertiesSnapshotCount");
+        final TimeSeriesLookupStorageCache<String, FDate> lookup = table.getLookupTableCache(KEY);
+        final File directory = lookup.getDirectoryHashKeyVersionMemory().getDirectoryHashKeyVersionDataShared();
+        Files.forceMkdir(directory);
+        final AtomicInteger wrapperLoads = new AtomicInteger();
+        final AtomicInteger chainBaseReads = new AtomicInteger();
+        final MemoryFileMetadata countingMetadata = new MemoryFileMetadata(directory) {
+            @Override
+            public ICloseableProperties getProperties() {
+                wrapperLoads.incrementAndGet();
+                return super.getProperties();
+            }
+
+            @Override
+            public int getChainBase(final IProperties properties) {
+                chainBaseReads.incrementAndGet();
+                return super.getChainBase(properties);
+            }
+        };
+        final AtomicInteger metadataLookups = new AtomicInteger();
+        final VersionedTimeSeriesMemoryFileLookupTable<FDate> publisher = new VersionedTimeSeriesMemoryFileLookupTable<FDate>(
+                lookup, directory, 0) {
+            @Override
+            public MemoryFileMetadata getMetadata() {
+                metadataLookups.incrementAndGet();
+                return countingMetadata;
+            }
+        };
+
+        publisher.put(new SingleSummaryIterator(summary(2021, 10L)));
+        Assertions.assertThat(wrapperLoads.get())
+                .as("one lazy properties wrapper per publish, shared by read and both upload checkpoints")
+                .isEqualTo(1);
+        Assertions.assertThat(metadataLookups.get()).as("one metadata resolution per publish").isEqualTo(1);
+        Assertions.assertThat(chainBaseReads.get()).as("one chain-base read from that snapshot").isEqualTo(1);
+        //the two upload phases still hold the expected byte/generation pairing and chain base/tail
+        final List<MemoryFileSummary> chain = publishedChain(publisher);
+        Assertions.assertThat(chain).as("published chain remains intact").hasSize(1);
+
+        wrapperLoads.set(0);
+        chainBaseReads.set(0);
+        metadataLookups.set(0);
+        try (ICloseableIterator<MemoryFileSummary> it = publisher.range()) {
+            Lists.toListWithoutHasNext(it, new ArrayList<>());
+        }
+        Assertions.assertThat(wrapperLoads.get())
+                .as("one lazy properties wrapper per range walk").isEqualTo(1);
+        Assertions.assertThat(chainBaseReads.get()).as("the range walk reads the base once").isEqualTo(1);
+        Assertions.assertThat(metadataLookups.get())
+                .as("the range walk resolves metadata once instead of once per access").isEqualTo(1);
     }
 
     // --- fixtures ---

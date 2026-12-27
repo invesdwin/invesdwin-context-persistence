@@ -117,8 +117,11 @@ public class VersionedTimeSeriesMemoryFileLookupTable<V> implements ITimeSeriesM
                 //appends or rewrites depends on it and cannot be revised once a byte of the new generation exists.
                 final MemoryFileSummary firstIncoming = nextOrNull(summaries);
                 final MemoryFileMetadata metadata = getMetadata();
-                final ChainWrite chainWrite;
-                try (ICloseableProperties properties = metadata.getProperties()) {
+                //One snapshot wrapper serves both read checkpoint and the two write phases below: TransactionalFileProperties
+                //loads memory.properties lazily once and close() uploads only when the snapshot was modified.
+                final ICloseableProperties properties = metadata.getProperties();
+                try {
+                    final ChainWrite chainWrite;
                     final int attestedChainBase = metadata.getChainBase(properties);
                     final FDate attestedChainTail = metadata.getChainTailFirstEndTime(properties);
                     final boolean rewriteChain = mustRewriteChain(attestedChainBase, attestedChainTail, newIndexNumber,
@@ -128,29 +131,33 @@ public class VersionedTimeSeriesMemoryFileLookupTable<V> implements ITimeSeriesM
                     }
                     chainWrite = writeChain(newCollection, properties, metadata, newIndexNumber, rewriteChain,
                             attestedChainBase, firstIncoming, summaries);
-                }
-                rewroteChain = chainWrite.rewriteChain;
+                    rewroteChain = chainWrite.rewriteChain;
+                    //Phase 1 upload of the byte high-water and generation pairing stays BEFORE the generation rename:
+                    //the crash-window attestation of an interrupted publish depends on this boundary.
+                    properties.close();
 
-                // Flush the final remaining item to the new file
-                if (chainWrite.lastWritten != null) {
-                    newCollection.add(chainWrite.lastWritten);
-                }
+                    // Flush the final remaining item to the new file
+                    if (chainWrite.lastWritten != null) {
+                        newCollection.add(chainWrite.lastWritten);
+                    }
 
-                newCollection.closeWithEmptyWrite();
+                    newCollection.closeWithEmptyWrite();
 
-                //The chain attestation - the base of the contiguous generation range, and the first value end time of
-                //the chain's last record - is written AFTER the generation lands, so it can never describe a base that
-                //is not on disk. A generation name carries no marker of whether it holds a full snapshot or a delta,
-                //so an attested base above the newest present would leave the live range ambiguous, and an ambiguous
-                //chain read is a wiped key. The byte high-water keeps its existing place because its pairing with the
-                //generation number already makes an interrupted publish recognisable.
-                try (ICloseableProperties properties = metadata.getProperties()) {
+                    //The chain attestation - the base of the contiguous generation range, and the first value end time of
+                    //the chain's last record - is written AFTER the generation lands, so it can never describe a base that
+                    //is not on disk. A generation name carries no marker of whether it holds a full snapshot or a delta,
+                    //so an attested base above the newest present would leave the live range ambiguous, and an ambiguous
+                    //chain read is a wiped key. This second upload carries the phase-one pair unchanged alongside the base.
                     metadata.setChainBase(properties,
                             chainWrite.rewriteChain ? newIndexNumber : chainWrite.attestedChainBase);
                     if (chainWrite.lastWritten != null && chainWrite.lastWritten.getFirstValueEndTime() != null) {
                         metadata.setChainTailFirstEndTime(properties,
                                 chainWrite.lastWritten.getFirstValueEndTime());
                     }
+                    properties.close();
+                } finally {
+                    //flush any modification made before a throwing phase, mirroring the previous try-with-resources close
+                    properties.close();
                 }
             }
 
@@ -369,9 +376,10 @@ public class VersionedTimeSeriesMemoryFileLookupTable<V> implements ITimeSeriesM
 
     @Override
     public synchronized ICloseableIterator<MemoryFileSummary> range() {
+        final MemoryFileMetadata metadata = getMetadata();
         final int attestedChainBase;
-        try (ICloseableProperties properties = getMetadata().getProperties()) {
-            attestedChainBase = getMetadata().getChainBase(properties);
+        try (ICloseableProperties properties = metadata.getProperties()) {
+            attestedChainBase = metadata.getChainBase(properties);
         }
         return newAttestedChainIterator(attestedChainBase);
     }
