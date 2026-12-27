@@ -249,6 +249,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     private IFileBufferCacheResult<V> resultCache_load(final ResultCacheKey key) throws Exception {
         final IFileBufferCacheResult<V> result = FileBufferCache.getResult(hashKey, key.getSummary(), key.getSource());
         if (result instanceof ArrayFileBufferCacheResult) {
+            //this per-key result cache is one cache owner; its removal releases the ownership reference
             final ArrayFileBufferCacheResult<?> cResult = (ArrayFileBufferCacheResult<?>) result;
             cResult.getRefCount().incrementAndGet();
         }
@@ -259,7 +260,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
             final RemovalCause cause) {
         if (value instanceof ArrayFileBufferCacheResult) {
             final ArrayFileBufferCacheResult<?> cValue = (ArrayFileBufferCacheResult<?>) value;
-            cValue.getRefCount().decrementAndGet();
+            cValue.releaseReference();
         }
     }
 

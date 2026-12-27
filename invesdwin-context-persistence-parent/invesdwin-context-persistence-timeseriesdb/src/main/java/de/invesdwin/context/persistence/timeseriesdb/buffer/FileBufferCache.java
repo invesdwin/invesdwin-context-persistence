@@ -121,12 +121,25 @@ public final class FileBufferCache {
         final IFileBufferCacheResult value = valueHolder.get();
         if (value instanceof ArrayFileBufferCacheResult) {
             final ArrayFileBufferCacheResult cValue = (ArrayFileBufferCacheResult) value;
-            if (cValue.isUsed() && cValue.getRefCount().get() == 0) {
-                final ArrayList arrayList = cValue.getList();
-                arrayList.clear();
-                LIST_POOL.returnObject(arrayList);
-            }
+            //this cache is the constructor owner; release it AFTER the valueHolder lookup so a collected soft reference
+            //does not double-release, and BEFORE the zero check so the list pools only when both cache owners and all
+            //active iterators are done
+            cValue.releaseReference();
         }
+    }
+
+    /**
+     * Returns the cleared list to {@link #LIST_POOL} exactly once when the last reference was released and the result had
+     * been used through an iterator. Called from the result's reference release, whichever owner (this cache, the per-key
+     * result cache or the last iterator) drove the count to zero.
+     */
+    static void poolResultIfUnused(final ArrayFileBufferCacheResult result) {
+        if (!result.isUsed() || !result.claimPoolList()) {
+            return;
+        }
+        final ArrayList arrayList = result.getList();
+        arrayList.clear();
+        LIST_POOL.returnObject(arrayList);
     }
 
     private static SoftReference resultCache_load(final ResultCacheKey key) throws Exception {

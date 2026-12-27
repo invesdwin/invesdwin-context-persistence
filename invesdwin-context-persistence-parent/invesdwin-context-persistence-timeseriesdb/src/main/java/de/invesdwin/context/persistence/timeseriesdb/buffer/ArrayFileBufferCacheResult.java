@@ -3,6 +3,7 @@ package de.invesdwin.context.persistence.timeseriesdb.buffer;
 import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import javax.annotation.concurrent.ThreadSafe;
@@ -24,9 +25,11 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
         implements IFileBufferCacheResult<V>, Closeable {
 
     private final ArrayList<V> list;
+    private final AtomicBoolean listPooled = new AtomicBoolean(false);
 
     public ArrayFileBufferCacheResult(final TextDescription name, final ArrayList<V> list) {
         super(name, new SynchronizedArrayListCloseableIterable<>(new ArrayListCloseableIterable<>(list)));
+        //the constructor's initial reference is the FileBufferCache RESULT_CACHE owner; FileBufferCache removal releases it
         getRefCount().incrementAndGet();
         this.list = list;
     }
@@ -36,9 +39,36 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
         return (IArrayListCloseableIterable<V>) super.getDelegate();
     }
 
+    /**
+     * Closing a cached result is not a reference release: cache owners release their reference when evicted
+     * ({@link FileBufferCache} and the per-key result cache), and each active iterator releases its own usage reference
+     * when closed. Try-with-resources consumers therefore stay safe without unbalancing the count.
+     */
     @Override
     public void close() {
-        getRefCount().decrementAndGet();
+        //noop: cache owners and active iterators own the reference count, not the result's Closeable contract
+    }
+
+    /**
+     * Marks that this result was read through an iterator, which is the precondition for returning its list to the pool
+     * once every reference is released.
+     */
+    public void markUsed() {
+        used = true;
+    }
+
+    /**
+     * Releases one reference (a cache owner or a closed iterator usage reference) and returns the list to the pool when
+     * the count reaches zero and the result had been used.
+     */
+    public void releaseReference() {
+        if (getRefCount().decrementAndGet() == 0) {
+            FileBufferCache.poolResultIfUnused(this);
+        }
+    }
+
+    boolean claimPoolList() {
+        return listPooled.compareAndSet(false, true);
     }
 
     public ArrayList<V> getList() {
@@ -251,17 +281,20 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
     }
 
     /**
-     * Keep the reference to the result so that weak eviction is delayed as long as this is used
+     * Keep the result strongly referenced while iterating and hold one usage reference so its list can never be
+     * returned to the pool while this iterator is still active.
      */
     private static final class ResultReferenceCloseableIterator<V> implements ICloseableIterator<V> {
-        @SuppressWarnings("unused")
         private final ArrayFileBufferCacheResult<V> result;
         private final ICloseableIterator<V> delegate;
+        private boolean closed;
 
         private ResultReferenceCloseableIterator(final ArrayFileBufferCacheResult<V> result,
                 final ICloseableIterator<V> delegate) {
             this.result = result;
             this.delegate = delegate;
+            result.markUsed();
+            result.getRefCount().incrementAndGet();
         }
 
         @Override
@@ -276,7 +309,11 @@ public class ArrayFileBufferCacheResult<V> extends RefCountReverseCloseableItera
 
         @Override
         public void close() {
-            delegate.close();
+            if (!closed) {
+                closed = true;
+                delegate.close();
+                result.releaseReference();
+            }
         }
     }
 
