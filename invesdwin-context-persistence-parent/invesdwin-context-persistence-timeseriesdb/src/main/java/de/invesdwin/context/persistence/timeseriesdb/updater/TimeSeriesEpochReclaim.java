@@ -135,15 +135,12 @@ public final class TimeSeriesEpochReclaim {
         try {
             final File dataDirectory = cache.getDirectoryHashKeyVersionMemory()
                     .getDirectoryHashKeyVersionDataShared();
-            final File[] attemptDataFiles = listAttemptDataFiles(dataDirectory, attemptId);
-            if (attemptDataFiles.length == 0) {
-                return;
-            }
             final File[] directoryFiles = dataDirectory.listFiles();
             if (directoryFiles == null) {
                 return;
             }
             final List<File> generationFiles = new ArrayList<>(directoryFiles.length);
+            final List<File> attemptDataFiles = new ArrayList<>();
             final Set<String> existingNames = ILockCollectionFactory.getInstance(false)
                     .newLinkedSet(directoryFiles.length);
             for (final File directoryFile : directoryFiles) {
@@ -151,6 +148,12 @@ public final class TimeSeriesEpochReclaim {
                 if (AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(directoryFile.getName())) {
                     generationFiles.add(directoryFile);
                 }
+                if (directoryFile.getName().startsWith(MemoryFiles.EPOCH_LOCAL_DATA_FILE_PREFIX + attemptId)) {
+                    attemptDataFiles.add(directoryFile);
+                }
+            }
+            if (attemptDataFiles.isEmpty()) {
+                return;
             }
             final ReferenceSet referencedNames = collectPublishedDataFileNames(dataDirectory, generationFiles,
                     existingNames, cache.getValueFixedLength(), cache.getCompressionFactory());
@@ -161,7 +164,8 @@ public final class TimeSeriesEpochReclaim {
                         referencedNames.getUnreliableReason());
                 return;
             }
-            deleteAttemptArtifacts(attemptDataFiles, referencedNames.getNames());
+            deleteAttemptArtifacts(attemptDataFiles.toArray(new File[attemptDataFiles.size()]),
+                    referencedNames.getNames());
         } catch (final Throwable t) {
             //reclaim is an optimization, never a cause of failure
             LOG.warn("Best-effort reclaim of the aborted attempt [%s] of key [%s] failed: %s", attemptId,

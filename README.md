@@ -412,7 +412,7 @@ In order to share data between processes and properly coordinate handling of upd
 
 ### TimeseriesDB query lookup optimizations
 
-Query lookup paths now hoist repeated table-cache retrieval in the base and segmented/live wrappers, cache the resolved value together with index lookups, defer result-source materialization until a cache miss, group FileBufferCache invalidation by hash key instead of scanning global caches, skip availability-bound callbacks for complete segments, consult newest live values first with explicit offsets, and return empty/null rather than dereferencing missing bounds on empty segmented stores. Details, deliberately retained contracts and regression coverage are in [query-lookup-optimizations.md](invesdwin-context-persistence-parent/invesdwin-context-persistence-timeseriesdb/doc/query-lookup-optimizations.md).
+Query lookup paths now hoist repeated table-cache retrieval in the base and segmented/live wrappers, cache the resolved value together with index lookups, defer result-source materialization until a cache miss, group FileBufferCache invalidation by hash key instead of scanning global caches, skip availability-bound callbacks for complete segments, consult newest live values first with explicit offsets, and return empty/null rather than dereferencing missing bounds on empty segmented stores. The residual audit pass also deduplicates remote-claim polling reads, uses one directory snapshot during abort reclaim, and filters cheap generation-name candidates so each caller parses once. Details, deliberately retained contracts and regression coverage are in [query-lookup-optimizations.md](invesdwin-context-persistence-parent/invesdwin-context-persistence-timeseriesdb/doc/query-lookup-optimizations.md).
 
 ## Support
 

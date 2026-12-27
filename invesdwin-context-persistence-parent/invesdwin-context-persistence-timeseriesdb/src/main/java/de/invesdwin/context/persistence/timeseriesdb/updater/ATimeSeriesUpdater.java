@@ -431,6 +431,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                 }
                 readUpdateProgress(prevProgress, updateProgressFile);
                 if (loopCheck.checkClockNoInterrupt()) {
+                    final boolean claimedByThisJvm = isLockClaimedByThisJvm(updateLock.getFile());
                     if (updateLock.tryLock()) {
                         try {
                             if (updateFinishedFile.exists()) {
@@ -444,7 +445,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                         } finally {
                             updateLock.close();
                         }
-                    } else if (isLockClaimedByThisJvm(updateLock.getFile())
+                    } else if (claimedByThisJvm
                             && !HeartbeatFileChannelLockRegistry.hasLiveLocalInstance(updateLock.getFile())) {
                         //same-JVM claim with no live registered instance: an orphaned result awaiting finalization.
                         //Nudge the phantom through once per key/minute (quiet heaps delay finalization for ages,
@@ -456,7 +457,7 @@ public abstract class ATimeSeriesUpdater<K, V> implements ITimeSeriesUpdater<K, 
                             System.gc();
                             System.runFinalization();
                         }
-                    } else if (isLockClaimedByThisJvm(updateLock.getFile())) {
+                    } else if (claimedByThisJvm) {
                         /*
                          * The beating update lock is claimed by a still-open HeartbeatFileChannelLock instance of this
                          * very JVM whose holder is not part of a cycle this thread can see (e.g. a long legitimate

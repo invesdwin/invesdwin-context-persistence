@@ -90,8 +90,8 @@ public class VersionedTimeSeriesMemoryFileLookupTable<V> implements ITimeSeriesM
      * and a second parse pass expensive.
      */
     public static File[] listIndexGenerations(final File directory) {
-        final File[] files = directory
-                .listFiles((dir, name) -> AMemoryFileSummarySerializingCollection.isIndexGenerationFileName(name));
+        final File[] files = directory.listFiles(
+                (dir, name) -> AMemoryFileSummarySerializingCollection.isIndexGenerationCandidateFileName(name));
         return files != null ? files : new File[0];
     }
 

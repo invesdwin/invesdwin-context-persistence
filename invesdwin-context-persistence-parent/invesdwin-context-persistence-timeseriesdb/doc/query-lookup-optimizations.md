@@ -20,12 +20,14 @@ This review targets lookup and deserialization work done by `ATimeSeriesDB`, `AS
 - `FileBufferCache` maintains a key-index per hash key for result and mmap entries; `remove(hashKey)` visits only that key's entries instead of scanning both global maps. Removal listeners prune the index, and reinitialization clears both. `TimeSeriesLookupStorageCache.clearCaches` also invalidates the per-key `resultCache`, so stale weak values cannot survive a generation reset. The segmented outer cache no longer calls `FileBufferCache.remove` with a key-level hash that cannot match segment-level entries.
 - `TimeSeriesDirectoryHashKey.getDirectoryHashKeyPerNode` returns the per-node field, keeping JVM isolation and preventing one node's progress cleanup from deleting another node's temporary directory.
 - Summary-only iterators in `sizeByValue` and range preload use `hasNext` instead of terminating every walk by catching `NoSuchElementException`.
+- Recovery walks: remote update polling reads the claim predicate once per clock-triggered iteration; abort reclaim uses one directory snapshot; generation listing filters cheap candidate names so each caller parses the generation number once.
 
 ## Deliberately retained contracts
 
 - Persistent lookup-table `deleteRange` still invalidates one hash key by destroying or scanning the shared lookup map on Chronicle/MapDB; partitioning that persistent store format is a separate architecture change.
 - Segmented index-boundary searches and prefix-value count walks remain backed by their loading caches; the resolved-index cache assumes complete status rows and reset generation invalidation.
 - Live-segment value methods that iterate serialized values keep direct `next()` termination, where a caught `NoSuchElementException` marks end-of-stream while a `SerializationException` still propagates corruption.
+- Residual candidates left unchanged: full payload-buffer purge on publish, captured segment-bounds overloads, properties snapshot caching across generation walks, array-result cache/consumer reference-count separation, combined latest-index/value segmented lookup, and direct heartbeat-registry path indexing remain documented candidates because each changes cache ownership, race semantics or persistent layout and needs a dedicated contract cell.
 
 ## Regression coverage
 

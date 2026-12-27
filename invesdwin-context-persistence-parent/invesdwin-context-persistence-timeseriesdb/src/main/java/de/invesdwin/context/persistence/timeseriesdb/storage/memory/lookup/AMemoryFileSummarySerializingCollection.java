@@ -47,6 +47,11 @@ public abstract class AMemoryFileSummarySerializingCollection extends Serializin
         return indexNumberOf(fileName) != Integer.MIN_VALUE;
     }
 
+    public static boolean isIndexGenerationCandidateFileName(final String fileName) {
+        final int underscoreIdx = fileName.indexOf('_');
+        return underscoreIdx > 0 && fileName.endsWith("_" + MEMORY_INDEX_FILE_NAME);
+    }
+
     /**
      * The generation number a file name carries, Integer.MIN_VALUE for anything that is not a generation (a malformed
      * prefix included), which is how the lookup table has always treated those names.
