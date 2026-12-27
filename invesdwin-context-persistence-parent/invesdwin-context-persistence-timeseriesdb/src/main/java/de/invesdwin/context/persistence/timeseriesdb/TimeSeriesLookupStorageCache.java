@@ -821,6 +821,36 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
     }
 
+    /**
+     * Resolves the position of the latest value at or before [date] together with that value from one loaded
+     * segment result. A summary before the first value falls back to index zero and the first value (the same fallback
+     * as {@link #latestValueIndexLookup(FDate)} followed by {@link #getLatestValue(long)}), and an empty range answers
+     * index {@code -1} with a null value.
+     */
+    public IndexedValue<V> getLatestValueIndexAndValue(final FDate date) {
+        final MemoryFileSummary summary = getLatestRangeKey(date);
+        if (summary == null) {
+            return new IndexedValue<>(-1L, null);
+        }
+        try (IFileBufferCacheResult<V> result = getResultCached("latestValueLookupCache.loadValue", summary,
+                DisabledLock.INSTANCE)) {
+            final int latestValueIndex = result.getLatestValueIndex(extractEndTime, date);
+            if (latestValueIndex == -1) {
+                final V firstValue = getFirstValue();
+                if (firstValue != null) {
+                    return new IndexedValue<>(0L, firstValue);
+                }
+                return new IndexedValue<>(-1L, null);
+            }
+            final long combinedIndex = summary.getPrecedingValueCount() + latestValueIndex;
+            final V latestValue = result.getLatestValue(latestValueIndex);
+            if (latestValue == null) {
+                return new IndexedValue<>(combinedIndex, getFirstValue());
+            }
+            return new IndexedValue<>(combinedIndex, latestValue);
+        }
+    }
+
     private V getLatestValueByValue(final FDate date) {
         final int version = directoryHashKey.getDirectoryHashKeyVersion().getVersion();
         final int indexNumber = memoryFileLookupTable.getCurrentIndexNumber();
@@ -1517,11 +1547,14 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
     }
 
-    private static final class IndexedValue<_V> {
+    /**
+     * The resolved position and the value already loaded for it, so a caller can answer both from one result load.
+     */
+    public static final class IndexedValue<_V> {
         private final long index;
         private final _V value;
 
-        private IndexedValue(final long index, final _V value) {
+        public IndexedValue(final long index, final _V value) {
             this.index = index;
             this.value = value;
         }

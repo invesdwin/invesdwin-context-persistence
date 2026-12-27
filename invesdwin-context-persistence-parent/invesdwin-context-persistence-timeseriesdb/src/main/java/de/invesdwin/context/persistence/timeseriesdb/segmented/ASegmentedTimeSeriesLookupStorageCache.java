@@ -1169,9 +1169,11 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 final TimeRange segment = it.next();
                 final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, segment);
                 maybeInitSegment(segmentedKey);
-                final long newValueIndex = segmentedTable.getLatestValueIndex(segmentedKey, date);
+                final TimeSeriesLookupStorageCache.IndexedValue<V> newValueIndexAndValue = segmentedTable
+                        .getLatestValueIndexAndValue(segmentedKey, date);
+                final long newValueIndex = newValueIndexAndValue.getIndex();
                 if (newValueIndex != -1L) {
-                    final V newValue = segmentedTable.getLatestValue(segmentedKey, newValueIndex);
+                    final V newValue = newValueIndexAndValue.getValue();
                     final FDate newValueTime = segmentedTable.extractEndTime(newValue);
                     if (newValueTime.isBeforeOrEqualToNotNullSafe(date)) {
                         /*

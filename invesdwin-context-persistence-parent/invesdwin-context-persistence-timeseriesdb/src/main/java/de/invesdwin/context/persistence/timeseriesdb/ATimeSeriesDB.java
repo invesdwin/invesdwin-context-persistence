@@ -293,6 +293,34 @@ public abstract class ATimeSeriesDB<K, V> implements ITimeSeriesDBInternals<K, V
         }
     }
 
+    /**
+     * Combined form of {@link #getLatestValueIndex(K, FDate)} followed by {@link #getLatestValue(K, long)}: the inner
+     * table lock and segment result load are resolved once per candidate segment while the null, MIN and MAX
+     * boundaries keep the same answers as the separate lookups.
+     */
+    public TimeSeriesLookupStorageCache.IndexedValue<V> getLatestValueIndexAndValue(final K key, final FDate date) {
+        final ILock readLock = getTableLock(key).readLock();
+        readLock.lock();
+        try {
+            final TimeSeriesLookupStorageCache<K, V> lookupTableCache = getLookupTableCache(key);
+            if (date == null || date.isAfterOrEqualToNotNullSafe(FDates.MAX_DATE)) {
+                final long index = lookupTableCache.size() - 1;
+                return new TimeSeriesLookupStorageCache.IndexedValue<>(index, lookupTableCache.getLastValue());
+            } else if (date.isBeforeOrEqualToNotNullSafe(FDates.MIN_DATE)) {
+                if (lookupTableCache.size() == 0) {
+                    return new TimeSeriesLookupStorageCache.IndexedValue<>(-1L, null);
+                } else {
+                    return new TimeSeriesLookupStorageCache.IndexedValue<>(0L,
+                            lookupTableCache.getFirstValue());
+                }
+            } else {
+                return lookupTableCache.getLatestValueIndexAndValue(date);
+            }
+        } finally {
+            readLock.unlock();
+        }
+    }
+
     @Override
     public V getLatestValue(final K key, final long index) {
         final ILock readLock = getTableLock(key).readLock();
