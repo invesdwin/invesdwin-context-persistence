@@ -3,9 +3,12 @@ package de.invesdwin.context.persistence.timeseriesdb.segmented;
 import de.invesdwin.util.concurrent.lock.ILock;
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
@@ -108,7 +111,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     private volatile boolean closed;
     private volatile Optional<V> cachedFirstValue;
     private volatile Optional<V> cachedLastValue;
-    private volatile long cachedSize = -1L;
     private volatile Optional<FDate> cachedPrevLastAvailableSegmentToWithoutLive;
     private volatile Optional<FDate> cachedPrevLastAvailableSegmentToWithLive;
     /**
@@ -237,7 +239,9 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     private final Map<SegmentedKey<K>, Future<?>> segmentedKey_maybeInitSegmentAsyncFuture = ILockCollectionFactory
             .getInstance(true)
             .newConcurrentMap();
-    private volatile int lastResetIndex = 0;
+    private final AtomicInteger lastResetIndex = new AtomicInteger();
+    private volatile SegmentCountSnapshot segmentCountSnapshot;
+    private final Object segmentCountSnapshotLock = new Object();
 
     public ASegmentedTimeSeriesLookupStorageCache(final ASegmentedTimeSeriesDB<K, V>.SegmentedTable segmentedTable,
             final SegmentedTimeSeriesStorage storage, final K key, final String hashKey) {
@@ -1185,13 +1189,81 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
      * index/lookup position caches. Used on segment updates and as part of clearCaches().
      */
     private void clearValueCaches() {
-        cachedSize = -1L;
+        segmentCountSnapshot = null;
         precedingValueCountCache.clear();
         latestSegmentedKeyFromIndexCache.clear();
         latestValueIndexLookupCache.clear();
         nextValueIndexLookupCache.clear();
         previousValueIndexLookupCache.clear();
-        lastResetIndex++;
+        lastResetIndex.incrementAndGet();
+    }
+
+    private static final class SegmentCountSnapshot {
+        private final int resetIndex;
+        private final List<SegmentCountEntry> entries;
+        private final Map<TimeRange, SegmentCountEntry> byRange;
+        private final long completeValueCount;
+
+        private SegmentCountSnapshot(final int resetIndex, final List<SegmentCountEntry> entries,
+                final Map<TimeRange, SegmentCountEntry> byRange, final long completeValueCount) {
+            this.resetIndex = resetIndex;
+            this.entries = entries;
+            this.byRange = byRange;
+            this.completeValueCount = completeValueCount;
+        }
+
+        private int getResetIndex() {
+            return resetIndex;
+        }
+
+        private List<SegmentCountEntry> getEntries() {
+            return entries;
+        }
+
+        private SegmentCountEntry getEntry(final TimeRange timeRange) {
+            return byRange.get(timeRange);
+        }
+
+        private long getCompleteValueCount() {
+            return completeValueCount;
+        }
+    }
+
+    private static final class SegmentCountEntry {
+        private final TimeRange timeRange;
+        private final boolean complete;
+        private final boolean completeOnly;
+        private final long lookupSize;
+        private final long precedingCompleteValueCount;
+
+        private SegmentCountEntry(final TimeRange timeRange, final boolean complete, final boolean completeOnly,
+                final long lookupSize, final long precedingCompleteValueCount) {
+            this.timeRange = timeRange;
+            this.complete = complete;
+            this.completeOnly = completeOnly;
+            this.lookupSize = lookupSize;
+            this.precedingCompleteValueCount = precedingCompleteValueCount;
+        }
+
+        private TimeRange getTimeRange() {
+            return timeRange;
+        }
+
+        private boolean isComplete() {
+            return complete;
+        }
+
+        private boolean isCompleteOnly() {
+            return completeOnly;
+        }
+
+        private long getLookupSize() {
+            return lookupSize;
+        }
+
+        private long getPrecedingCompleteValueCount() {
+            return precedingCompleteValueCount;
+        }
     }
 
     public long getLatestValueIndex(final FDate pDate) {
@@ -1357,24 +1429,74 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private IndexedSegmentedKey<K> newLatestSegmentedKeyFromIndex(final long index) {
-        long precedingValueCount = 0;
-        try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
-            while (rangeValues.hasNext()) {
-                final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
-                final SegmentStatus status = row.getValue();
-                if (status == SegmentStatus.COMPLETE) {
-                    final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, row.getKey());
-                    final long combinedValueCount = precedingValueCount
-                            + segmentedTable.getLookupTableCache(segmentedKey).size();
-                    if (combinedValueCount > index) {
-                        return new IndexedSegmentedKey<>(segmentedKey, precedingValueCount);
-                    } else {
-                        precedingValueCount = combinedValueCount;
-                    }
-                }
+        final SegmentCountSnapshot snapshot = getSegmentCountSnapshot();
+        for (final SegmentCountEntry entry : snapshot.getEntries()) {
+            if (!entry.isCompleteOnly()) {
+                continue;
+            }
+            final long combinedValueCount = entry.getPrecedingCompleteValueCount() + entry.getLookupSize();
+            if (combinedValueCount > index) {
+                return new IndexedSegmentedKey<>(
+                        new SegmentedKey<K>(key, entry.getTimeRange()), entry.getPrecedingCompleteValueCount());
             }
         }
         return null;
+    }
+
+    private SegmentCountSnapshot getSegmentCountSnapshot() {
+        int epoch = lastResetIndex.get();
+        SegmentCountSnapshot snapshot = segmentCountSnapshot;
+        if (snapshot != null && snapshot.getResetIndex() == epoch) {
+            return snapshot;
+        }
+        synchronized (segmentCountSnapshotLock) {
+            snapshot = segmentCountSnapshot;
+            if (snapshot != null && snapshot.getResetIndex() == epoch) {
+                return snapshot;
+            }
+            //A snapshot built while an update/delete moved the reset generation is discarded and rebuilt so a completed,
+            //deleted or reset segment is never served from a mixed scan; the epoch check after the walk closes the window
+            //between a concurrent clear and the cache publication.
+            while (true) {
+                final SegmentCountSnapshot rebuilt = newSegmentCountSnapshot(epoch);
+                final int observedEpoch = lastResetIndex.get();
+                if (observedEpoch == epoch) {
+                    segmentCountSnapshot = rebuilt;
+                    return rebuilt;
+                }
+                epoch = observedEpoch;
+            }
+        }
+    }
+
+    private SegmentCountSnapshot newSegmentCountSnapshot(final int resetIndex) {
+        final List<SegmentCountEntry> entries = new ArrayList<>();
+        final Map<TimeRange, SegmentCountEntry> byRange = ILockCollectionFactory.getInstance(false).newMap();
+        long precedingCompleteValueCount = 0L;
+        try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
+            while (rangeValues.hasNext()) {
+                final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
+                final TimeRange timeRange = row.getKey();
+                final SegmentStatus status = row.getValue();
+                final boolean complete = status != null && status.isComplete();
+                final boolean completeOnly = status == SegmentStatus.COMPLETE;
+                final long lookupSize;
+                if (complete) {
+                    final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, timeRange);
+                    lookupSize = segmentedTable.getLookupTableCache(segmentedKey).size();
+                } else {
+                    lookupSize = 0L;
+                }
+                final SegmentCountEntry entry = new SegmentCountEntry(timeRange, complete, completeOnly, lookupSize,
+                        precedingCompleteValueCount);
+                entries.add(entry);
+                byRange.put(timeRange, entry);
+                if (completeOnly) {
+                    precedingCompleteValueCount += lookupSize;
+                }
+            }
+        }
+        return new SegmentCountSnapshot(resetIndex, entries, byRange, precedingCompleteValueCount);
     }
 
     public V getPreviousValue(final FDate date, final int shiftBackUnits) {
@@ -1861,34 +1983,27 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                  * reached from deleteAll and from the size paths), and an exception turned 39 cells of the module's
                  * own segmented-store suites red.
                  */
-                final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, value);
-                if (!isSegmentComplete(segmentedKey)) {
-                    return -1L;
+                final SegmentCountEntry entry = getSegmentCountSnapshot().getEntry(value);
+                if (entry == null) {
+                    //an external status row not in the snapshot range: keep the live completeness read but never build a prefix
+                    final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, value);
+                    if (!isSegmentComplete(segmentedKey)) {
+                        return -1L;
+                    }
+                    precedingValueCount += segmentedTable.getLookupTableCache(segmentedKey).size();
+                } else {
+                    if (!entry.isComplete()) {
+                        return -1L;
+                    }
+                    precedingValueCount += entry.getLookupSize();
                 }
-                precedingValueCount += segmentedTable.getLookupTableCache(segmentedKey).size();
             }
         }
         return precedingValueCount;
     }
 
     public long size() {
-        long cachedSizeCopy = cachedSize;
-        if (cachedSizeCopy == -1L) {
-            long size = 0;
-            try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
-                while (rangeValues.hasNext()) {
-                    final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
-                    final SegmentStatus status = row.getValue();
-                    if (status == SegmentStatus.COMPLETE) {
-                        final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, row.getKey());
-                        size += segmentedTable.getLookupTableCache(segmentedKey).size();
-                    }
-                }
-            }
-            cachedSizeCopy = size;
-            cachedSize = cachedSizeCopy;
-        }
-        return cachedSizeCopy;
+        return getSegmentCountSnapshot().getCompleteValueCount();
     }
 
     public long size(final FDate from, final FDate to) {
@@ -2038,7 +2153,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
         @Override
         protected int getLastResetIndex() {
-            return lastResetIndex;
+            return lastResetIndex.get();
         }
     }
 
