@@ -286,6 +286,11 @@ public class PeriodicalSegmentFinder {
     }
 
     public static AHistoricalCache<TimeRange> newCache(final Duration period, final boolean threadSafe) {
+        return newCache(period, threadSafe, false);
+    }
+
+    public static AHistoricalCache<TimeRange> newCache(final Duration period, final boolean threadSafe,
+            final boolean highConcurrency) {
         return new AHistoricalCache<TimeRange>() {
 
             private final PeriodicalSegmentFinder calculation = PeriodicalSegmentFinder.newInstance(period);
@@ -298,6 +303,11 @@ public class PeriodicalSegmentFinder {
             @Override
             public boolean isThreadSafe() {
                 return threadSafe;
+            }
+
+            @Override
+            public boolean isHighConcurrency() {
+                return threadSafe && highConcurrency;
             }
 
             @Override
