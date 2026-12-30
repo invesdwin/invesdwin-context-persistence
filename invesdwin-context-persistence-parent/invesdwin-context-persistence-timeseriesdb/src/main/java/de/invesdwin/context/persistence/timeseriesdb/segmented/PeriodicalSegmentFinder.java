@@ -6,6 +6,7 @@ import java.util.function.Function;
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
 
+import de.invesdwin.util.collections.factory.ILockCollectionFactory;
 import de.invesdwin.util.collections.loadingcache.historical.AHistoricalCache;
 import de.invesdwin.util.math.expression.lambda.IEvaluateGenericFDate;
 import de.invesdwin.util.time.date.FDate;
@@ -287,6 +288,10 @@ public class PeriodicalSegmentFinder {
 
     public static AHistoricalCache<TimeRange> newCache(final Duration period, final boolean threadSafe) {
         return newCache(period, threadSafe, false);
+    }
+
+    public static AHistoricalCache<TimeRange> newCache(final Duration period, final ILockCollectionFactory lockFactory) {
+        return newCache(period, lockFactory.isThreadSafe(), lockFactory.isHighConcurrency());
     }
 
     public static AHistoricalCache<TimeRange> newCache(final Duration period, final boolean threadSafe,
