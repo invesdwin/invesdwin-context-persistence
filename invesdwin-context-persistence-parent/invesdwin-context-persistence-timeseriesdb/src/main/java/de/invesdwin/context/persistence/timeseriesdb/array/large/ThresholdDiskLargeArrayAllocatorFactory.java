@@ -31,7 +31,7 @@ public final class ThresholdDiskLargeArrayAllocatorFactory implements ILargeArra
     private final String name;
 
     @GuardedBy("this")
-    private ThresholdDiskLargeArrayAllocator allocator;
+    private volatile ThresholdDiskLargeArrayAllocator allocator;
 
     private ThresholdDiskLargeArrayAllocatorFactory(final String name) {
         this.name = name;
