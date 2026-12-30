@@ -32,7 +32,7 @@ public final class ThresholdDiskPrimitiveArrayAllocatorFactory implements IPrimi
     private final String name;
 
     @GuardedBy("this")
-    private ThresholdDiskPrimitiveArrayAllocator allocator;
+    private volatile ThresholdDiskPrimitiveArrayAllocator allocator;
 
     private ThresholdDiskPrimitiveArrayAllocatorFactory(final String name) {
         this.name = name;

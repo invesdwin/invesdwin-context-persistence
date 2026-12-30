@@ -3,11 +3,11 @@ package de.invesdwin.context.persistence.timeseriesdb.segmented;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 
-import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
 
 import de.invesdwin.util.collections.factory.ILockCollectionFactory;
 import de.invesdwin.util.collections.loadingcache.historical.AHistoricalCache;
+import de.invesdwin.util.concurrent.reference.WeakThreadLocalReference;
 import de.invesdwin.util.math.expression.lambda.IEvaluateGenericFDate;
 import de.invesdwin.util.time.date.FDate;
 import de.invesdwin.util.time.date.FDates;
@@ -81,10 +81,7 @@ public class PeriodicalSegmentFinder {
 
     private final Duration period;
     private final FTimeUnit boundsTimeUnit;
-    @GuardedBy("this")
-    private TimeRange calculationBounds = null;
-    @GuardedBy("this")
-    private TimeRange curTimeRange = null;
+    private final WeakThreadLocalReference<CalculationMemo> calculationMemo = newCalculationMemoThreadLocal();
 
     public PeriodicalSegmentFinder(final Duration period, final FTimeUnit incrementTimeUnit, final int incrementCount,
             final FTimeUnit boundsTimeUnit) {
@@ -121,35 +118,50 @@ public class PeriodicalSegmentFinder {
         this.boundsTimeUnit = boundsTimeUnit;
     }
 
-    public synchronized TimeRange getSegment(final FDate key) {
-        if (calculationBounds == null || calculationBounds.getFrom().isAfterNotNullSafe(key)
-                || calculationBounds.getTo().isBeforeNotNullSafe(key)) {
-            calculationBounds = newCalculationBounds(key);
-            curTimeRange = null;
+    private static WeakThreadLocalReference<CalculationMemo> newCalculationMemoThreadLocal() {
+        return new WeakThreadLocalReference<CalculationMemo>() {
+            @Override
+            protected CalculationMemo initialValue() {
+                return new CalculationMemo();
+            }
+        };
+    }
+
+    public TimeRange getSegment(final FDate key) {
+        final CalculationMemo memo = calculationMemo.get();
+        if (memo.calculationBounds == null || memo.calculationBounds.getFrom().isAfterNotNullSafe(key)
+                || memo.calculationBounds.getTo().isBeforeNotNullSafe(key)) {
+            memo.calculationBounds = newCalculationBounds(key);
+            memo.curTimeRange = null;
         }
 
-        if (curTimeRange == null) {
+        if (memo.curTimeRange == null) {
             //init first timerange
-            curTimeRange = calculateNextTimeRange(calculationBounds.getFrom());
+            memo.curTimeRange = calculateNextTimeRange(memo.calculationBounds.getFrom());
         }
 
-        if (curTimeRange.getFrom().isAfterNotNullSafe(key)) {
+        if (memo.curTimeRange.getFrom().isAfterNotNullSafe(key)) {
             do {
                 //go back a few steps
-                curTimeRange = calculatePrevTimeRange(curTimeRange.getFrom());
-            } while (curTimeRange.getFrom().isAfterNotNullSafe(key));
-        } else if (curTimeRange.getTo().isBeforeNotNullSafe(key)) {
+                memo.curTimeRange = calculatePrevTimeRange(memo.curTimeRange.getFrom());
+            } while (memo.curTimeRange.getFrom().isAfterNotNullSafe(key));
+        } else if (memo.curTimeRange.getTo().isBeforeNotNullSafe(key)) {
             do {
                 //go forward a few steps
-                curTimeRange = calculateNextTimeRange(curTimeRange.getFrom());
-            } while (curTimeRange.getTo().isBeforeNotNullSafe(key));
+                memo.curTimeRange = calculateNextTimeRange(memo.curTimeRange.getFrom());
+            } while (memo.curTimeRange.getTo().isBeforeNotNullSafe(key));
         }
 
-        if (calculationBounds.getTo().isBeforeNotNullSafe(curTimeRange.getTo())) {
-            curTimeRange = new TimeRange(curTimeRange.getFrom(), calculationBounds.getTo());
+        if (memo.calculationBounds.getTo().isBeforeNotNullSafe(memo.curTimeRange.getTo())) {
+            memo.curTimeRange = new TimeRange(memo.curTimeRange.getFrom(), memo.calculationBounds.getTo());
         }
 
-        return curTimeRange;
+        return memo.curTimeRange;
+    }
+
+    private static final class CalculationMemo {
+        private TimeRange calculationBounds = null;
+        private TimeRange curTimeRange = null;
     }
 
     private TimeRange calculateNextTimeRange(final FDate curTimeRangeFrom) {
