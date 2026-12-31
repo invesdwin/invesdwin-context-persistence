@@ -59,14 +59,17 @@ public final class ThresholdDiskLargeArrayAllocatorFactory implements ILargeArra
 
     @Override
     public ILargeArrayAllocator newInstance() {
-        if (allocator == null) {
+        ThresholdDiskLargeArrayAllocator copy = allocator;
+        if (copy == null) {
             synchronized (this) {
-                if (allocator == null) {
-                    allocator = new ThresholdDiskLargeArrayAllocator(name);
+                copy = allocator;
+                if (copy == null) {
+                    copy = new ThresholdDiskLargeArrayAllocator(name);
+                    allocator = copy;
                 }
             }
         }
-        return allocator;
+        return copy;
     }
 
     @Override
