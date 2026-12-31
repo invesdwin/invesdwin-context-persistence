@@ -324,7 +324,7 @@ public class PeriodicalSegmentFinder {
 
             @Override
             public boolean isHighConcurrency() {
-                return threadSafe && highConcurrency;
+                return highConcurrency;
             }
 
             @Override

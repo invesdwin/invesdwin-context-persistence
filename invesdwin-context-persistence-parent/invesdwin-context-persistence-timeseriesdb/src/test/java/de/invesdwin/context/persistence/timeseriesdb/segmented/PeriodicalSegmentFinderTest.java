@@ -37,7 +37,7 @@ public class PeriodicalSegmentFinderTest extends ATest {
         Assertions.assertThat(PeriodicalSegmentFinder.newCache(Duration.ONE_DAY, true).isHighConcurrency())
                 .isFalse();
         Assertions.assertThat(PeriodicalSegmentFinder.newCache(Duration.ONE_DAY, false, true).isHighConcurrency())
-                .isFalse();
+                .isTrue();
     }
 
 }
