@@ -3,21 +3,21 @@ package de.invesdwin.context.persistence.timeseriesdb.buffer;
 import java.util.List;
 import java.util.function.Function;
 
-import javax.annotation.concurrent.NotThreadSafe;
+import javax.annotation.concurrent.ThreadSafe;
 
 import de.invesdwin.util.collections.iterable.ICloseableIterator;
 import de.invesdwin.util.collections.iterable.IReverseCloseableIterable;
 import de.invesdwin.util.collections.iterable.skip.ASkippingIterator;
 import de.invesdwin.util.collections.list.Lists;
+import de.invesdwin.util.concurrent.reference.WeakThreadLocalReference;
 import de.invesdwin.util.error.FastNoSuchElementException;
 import de.invesdwin.util.time.date.FDate;
 
-@NotThreadSafe
+@ThreadSafe
 public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<V> {
 
     private final IReverseCloseableIterable<V> delegate;
-    private V latestValueByIndex;
-    private int latestValueIndexByIndex = -1;
+    private final WeakThreadLocalReference<PositionalCache<V>> positionalCacheHolder = new PositionalCacheHolder<>();
 
     public IterableFileBufferCacheResult(final IReverseCloseableIterable<V> delegate) {
         this.delegate = delegate;
@@ -136,8 +136,9 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
             }
         }
         if (latestValue != null) {
-            latestValueByIndex = latestValue;
-            latestValueIndexByIndex = curIndex;
+            final PositionalCache<V> cache = positionalCacheHolder.get();
+            cache.latestValueByIndex = latestValue;
+            cache.latestValueIndexByIndex = curIndex;
         }
         return latestValue;
     }
@@ -165,12 +166,14 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         }
 
         if (latestValue != null) {
-            latestValueByIndex = latestValue;
-            latestValueIndexByIndex = curIndex;
+            final PositionalCache<V> cache = positionalCacheHolder.get();
+            cache.latestValueByIndex = latestValue;
+            cache.latestValueIndexByIndex = curIndex;
             return latestValue;
         } else if (firstValue != null) {
-            latestValueByIndex = firstValue;
-            latestValueIndexByIndex = 0;
+            final PositionalCache<V> cache = positionalCacheHolder.get();
+            cache.latestValueByIndex = firstValue;
+            cache.latestValueIndexByIndex = 0;
             return firstValue;
         }
 
@@ -195,8 +198,9 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
             }
         }
         if (latestValue != null) {
-            latestValueByIndex = latestValue;
-            latestValueIndexByIndex = curIndex;
+            final PositionalCache<V> cache = positionalCacheHolder.get();
+            cache.latestValueByIndex = latestValue;
+            cache.latestValueIndexByIndex = curIndex;
         }
         return curIndex;
     }
@@ -226,12 +230,14 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         }
 
         if (latestValue != null) {
-            latestValueByIndex = latestValue;
-            latestValueIndexByIndex = curIndex;
+            final PositionalCache<V> cache = positionalCacheHolder.get();
+            cache.latestValueByIndex = latestValue;
+            cache.latestValueIndexByIndex = curIndex;
             return curIndex;
         } else if (hasFirst) {
-            latestValueByIndex = firstValue;
-            latestValueIndexByIndex = 0;
+            final PositionalCache<V> cache = positionalCacheHolder.get();
+            cache.latestValueByIndex = firstValue;
+            cache.latestValueIndexByIndex = 0;
             return 0;
         }
         return -1;
@@ -261,8 +267,9 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         if (index < 0) {
             return null;
         }
-        if (latestValueIndexByIndex == index) {
-            return latestValueByIndex;
+        final PositionalCache<V> cache = positionalCacheHolder.get();
+        if (cache.latestValueIndexByIndex == index) {
+            return cache.latestValueByIndex;
         }
         V latestValue = null;
         try (ICloseableIterator<V> it = iterator()) {
@@ -277,8 +284,8 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
             }
         }
         if (latestValue != null) {
-            latestValueByIndex = latestValue;
-            latestValueIndexByIndex = index;
+            cache.latestValueByIndex = latestValue;
+            cache.latestValueIndexByIndex = index;
         }
         return latestValue;
     }
@@ -288,8 +295,9 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         if (index < 0) {
             return getLatestValue(0);
         }
-        if (latestValueIndexByIndex == index) {
-            return latestValueByIndex;
+        final PositionalCache<V> cache = positionalCacheHolder.get();
+        if (cache.latestValueIndexByIndex == index) {
+            return cache.latestValueByIndex;
         }
         int curIndex = -1;
         V latestValue = null;
@@ -307,14 +315,14 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
         }
 
         if (latestValue != null) {
-            latestValueByIndex = latestValue;
-            latestValueIndexByIndex = index;
+            cache.latestValueByIndex = latestValue;
+            cache.latestValueIndexByIndex = index;
             return latestValue;
         }
         // If we exhausted the iterator before reaching the index, return the last value seen
         if (lastValueSeen != null) {
-            latestValueByIndex = lastValueSeen;
-            latestValueIndexByIndex = curIndex;
+            cache.latestValueByIndex = lastValueSeen;
+            cache.latestValueIndexByIndex = curIndex;
             return lastValueSeen;
         }
         return null;
@@ -328,6 +336,20 @@ public class IterableFileBufferCacheResult<V> implements IFileBufferCacheResult<
     @Override
     public void close() {
         //noop
+    }
+
+    private static final class PositionalCacheHolder<V> extends WeakThreadLocalReference<PositionalCache<V>> {
+
+        @Override
+        protected PositionalCache<V> initialValue() {
+            return new PositionalCache<V>();
+        }
+    }
+
+    private static final class PositionalCache<V> {
+
+        private V latestValueByIndex;
+        private int latestValueIndexByIndex = -1;
     }
 
 }
