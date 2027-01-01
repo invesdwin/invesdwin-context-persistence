@@ -265,8 +265,9 @@ public final class FileBufferCache {
     }
 
     protected static void maybeEvictOneResult(final ConcurrentMap<ResultCacheKey, ?> asMap) {
-        if (asMap.size() >= TimeSeriesProperties.FILE_BUFFER_CACHE_MIN_SEGMENTS_COUNT) {
-            synchronized (RESULT_CACHE) {
+        if (asMap.size() >= TimeSeriesProperties.FILE_BUFFER_CACHE_MIN_SEGMENTS_COUNT
+                && RESULT_CACHE_CLEAR_LOCK.tryLock()) {
+            try {
                 if (asMap.size() >= TimeSeriesProperties.FILE_BUFFER_CACHE_MIN_SEGMENTS_COUNT) {
                     /*
                      * either clear the whole cache in maybeClearCacheUnchecked or evict one element to make space for
@@ -283,6 +284,8 @@ public final class FileBufferCache {
                         }
                     }
                 }
+            } finally {
+                RESULT_CACHE_CLEAR_LOCK.unlock();
             }
         }
     }

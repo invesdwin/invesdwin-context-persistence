@@ -28,4 +28,16 @@ public class PeriodicalSegmentFinderTest extends ATest {
                         "2020-12-31T22:00:00.000.000.000.000 -> 2021-01-01T21:59:59.999.999.999.999 => PT23H59M59.999.999.999.999S");
     }
 
+    @Test
+    public void testHighConcurrencyHistoricalBackingOption() {
+        Assertions.assertThat(PeriodicalSegmentFinder.newCache(Duration.ONE_DAY, true, true).isHighConcurrency())
+                .isTrue();
+        Assertions.assertThat(PeriodicalSegmentFinder.newCache(Duration.ONE_DAY, true, false).isHighConcurrency())
+                .isFalse();
+        Assertions.assertThat(PeriodicalSegmentFinder.newCache(Duration.ONE_DAY, true).isHighConcurrency())
+                .isFalse();
+        Assertions.assertThat(PeriodicalSegmentFinder.newCache(Duration.ONE_DAY, false, true).isHighConcurrency())
+                .isTrue();
+    }
+
 }

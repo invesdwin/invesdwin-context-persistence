@@ -37,37 +37,45 @@ public class TimeSeriesDirectoryHashKeyVersionData implements ITimeSeriesDirecto
     @Override
     public File getDirectoryHashKeyVersionDataShared() {
         maybeReset();
-        if (directoryHashKeyVersionDataShared == null) {
+        File copy = directoryHashKeyVersionDataShared;
+        if (copy == null) {
             synchronized (this) {
-                if (directoryHashKeyVersionDataShared == null) {
-                    directoryHashKeyVersionDataShared = new File(parent.getDirectoryHashKeyVersionShared(), dataId);
+                maybeReset();
+                copy = directoryHashKeyVersionDataShared;
+                if (copy == null) {
+                    copy = new File(parent.getDirectoryHashKeyVersionShared(), dataId);
                     try {
-                        Files.forceMkdir(directoryHashKeyVersionDataShared);
+                        Files.forceMkdir(copy);
                     } catch (final IOException e) {
                         throw new RuntimeException(e);
                     }
+                    directoryHashKeyVersionDataShared = copy;
                 }
             }
         }
-        return directoryHashKeyVersionDataShared;
+        return copy;
     }
 
     @Override
     public File getDirectoryHashKeyVersionDataPerNode() {
         maybeReset();
-        if (directoryHashKeyVersionDataPerNode == null) {
+        File copy = directoryHashKeyVersionDataPerNode;
+        if (copy == null) {
             synchronized (this) {
-                if (directoryHashKeyVersionDataPerNode == null) {
-                    directoryHashKeyVersionDataPerNode = new File(parent.getDirectoryHashKeyVersionPerNode(), dataId);
+                maybeReset();
+                copy = directoryHashKeyVersionDataPerNode;
+                if (copy == null) {
+                    copy = new File(parent.getDirectoryHashKeyVersionPerNode(), dataId);
                     try {
-                        Files.forceMkdir(directoryHashKeyVersionDataPerNode);
+                        Files.forceMkdir(copy);
                     } catch (final IOException e) {
                         throw new RuntimeException(e);
                     }
+                    directoryHashKeyVersionDataPerNode = copy;
                 }
             }
         }
-        return directoryHashKeyVersionDataPerNode;
+        return copy;
     }
 
     private void maybeReset() {
