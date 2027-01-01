@@ -5,7 +5,11 @@ import de.invesdwin.util.collections.iterable.ICloseableIterator;
 
 public interface ITimeSeriesMemoryFileLookupTable {
 
-    void put(ICloseableIterator<MemoryFileSummary> summaries);
+    /**
+     * Publishes the staged summaries and returns true when the publish rewrote the chain (or replaced its tail record) and
+     * false when it appended a delta generation onto the existing chain.
+     */
+    boolean put(ICloseableIterator<MemoryFileSummary> summaries);
 
     ICloseableIterator<MemoryFileSummary> range();
 

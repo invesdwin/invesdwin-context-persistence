@@ -7,12 +7,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -22,6 +22,7 @@ import org.apache.commons.lang3.SerializationException;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.github.benmanes.caffeine.cache.RemovalCause;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 
 import de.invesdwin.context.integration.compression.DisabledCompressionFactory;
 import de.invesdwin.context.integration.compression.ICompressionFactory;
@@ -131,7 +132,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
             return latestValueIndexLookup(key);
         }
     };
-    private final ILoadingCache<RangeShiftUnitsKey, Long> previousValueIndexLookupCache = new ALoadingCache<RangeShiftUnitsKey, Long>() {
+    private final ILoadingCache<RangeShiftUnitsKey, IndexedValue<V>> previousValueIndexLookupCache = new ALoadingCache<RangeShiftUnitsKey, IndexedValue<V>>() {
 
         @Override
         protected Integer getInitialMaximumSize() {
@@ -149,11 +150,11 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
 
         @Override
-        protected Long loadValue(final RangeShiftUnitsKey key) {
+        protected IndexedValue<V> loadValue(final RangeShiftUnitsKey key) {
             return previousValueIndexLookup(key.getRangeKey(), key.getShiftUnits());
         }
     };
-    private final ILoadingCache<RangeShiftUnitsKey, Long> nextValueIndexLookupCache = new ALoadingCache<RangeShiftUnitsKey, Long>() {
+    private final ILoadingCache<RangeShiftUnitsKey, IndexedValue<V>> nextValueIndexLookupCache = new ALoadingCache<RangeShiftUnitsKey, IndexedValue<V>>() {
 
         @Override
         protected Integer getInitialMaximumSize() {
@@ -171,7 +172,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
 
         @Override
-        protected Long loadValue(final RangeShiftUnitsKey key) {
+        protected IndexedValue<V> loadValue(final RangeShiftUnitsKey key) {
             return nextValueIndexLookup(key.getRangeKey(), key.getShiftUnits());
         }
     };
@@ -208,6 +209,9 @@ public class TimeSeriesLookupStorageCache<K, V> {
             null);
     private final Log log = new Log(this);
     private final LoadingCache<ResultCacheKey, IFileBufferCacheResult<V>> resultCache;
+    private int resultCacheLoadCount;
+    private int resultCacheLookupCount;
+    private Runnable resultCacheLoadedHook;
     private final ITimeSeriesDirectoryHashKey directoryHashKey;
     private final TimeSeriesDirectoryHashKeyVersionData directoryHashKeyVersionMemory;
 
@@ -233,6 +237,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
         this.batchFlushInterval = batchFlushInterval;
         this.resultCache = Caffeine.newBuilder()
                 .maximumSize(TimeSeriesProperties.FILE_BUFFER_CACHE_MIN_SEGMENTS_COUNT)
+                .recordStats()
                 /*
                  * evict more aggressively than the file buffer cache so that file buffer cache results are kept alive
                  * longer to keep the really hot segments longer in memory
@@ -249,20 +254,52 @@ public class TimeSeriesLookupStorageCache<K, V> {
         return batchFlushInterval;
     }
 
+    public CacheStats getResultCacheStats() {
+        return resultCache.stats();
+    }
+
+    public int getResultCacheLoadCount() {
+        return resultCacheLoadCount;
+    }
+
+    public int getResultCacheLookupCount() {
+        return resultCacheLookupCount;
+    }
+
+    public void resetResultCacheCounters() {
+        resultCacheLoadCount = 0;
+        resultCacheLookupCount = 0;
+    }
+
+    void setResultCacheLoadedHook(final Runnable resultCacheLoadedHook) {
+        this.resultCacheLoadedHook = resultCacheLoadedHook;
+    }
+
     private IFileBufferCacheResult<V> resultCache_load(final ResultCacheKey key) throws Exception {
-        final IFileBufferCacheResult<V> result = FileBufferCache.getResult(hashKey, key.getSummary(), key.getSource());
-        if (result instanceof ArrayFileBufferCacheResult) {
-            final ArrayFileBufferCacheResult<?> cResult = (ArrayFileBufferCacheResult<?>) result;
-            cResult.getRefCount().incrementAndGet();
+        resultCacheLoadCount++;
+        final Runnable hook = resultCacheLoadedHook;
+        boolean hookRun = false;
+        for (int attempt = 0; attempt < 16; attempt++) {
+            final IFileBufferCacheResult<V> result = FileBufferCache.getResult(hashKey, key.getSummary(),
+                    key.getSource());
+            if (!hookRun && hook != null) {
+                hookRun = true;
+                hook.run();
+            }
+            if (FileBufferCache.acquireResultOwnerReference(result)) {
+                return result;
+            }
         }
-        return result;
+        throw new RetryLaterRuntimeException(
+                "Unable to acquire a live owner reference for the per-key result cache of [" + hashKey
+                        + "] after repeated concurrent removals");
     }
 
     private void resultCache_onRemoval(final ResultCacheKey key, final IFileBufferCacheResult<V> value,
             final RemovalCause cause) {
         if (value instanceof ArrayFileBufferCacheResult) {
             final ArrayFileBufferCacheResult<?> cValue = (ArrayFileBufferCacheResult<?>) value;
-            cValue.getRefCount().decrementAndGet();
+            cValue.releaseReference();
         }
     }
 
@@ -549,10 +586,8 @@ public class TimeSeriesLookupStorageCache<K, V> {
             @Override
             protected ICloseableIterator<V> transform(final MemoryFileSummary value) {
                 if (TimeSeriesProperties.FILE_BUFFER_CACHE_PRELOAD_ENABLED) {
-                    try {
+                    if (fileIterator.hasNext()) {
                         preloadResultCached(READ_RANGE_VALUES, fileIterator.peek(), readLock);
-                    } catch (final NoSuchElementException e) {
-                        //end reached
                     }
                 }
                 try (IFileBufferCacheResult<V> serializingCollection = getResultCached(READ_RANGE_VALUES, value,
@@ -576,10 +611,8 @@ public class TimeSeriesLookupStorageCache<K, V> {
             @Override
             protected ICloseableIterator<V> transform(final MemoryFileSummary value) {
                 if (TimeSeriesProperties.FILE_BUFFER_CACHE_PRELOAD_ENABLED) {
-                    try {
+                    if (fileIterator.hasNext()) {
                         preloadResultCached(READ_RANGE_VALUES_REVERSE, fileIterator.peek(), readLock);
-                    } catch (final NoSuchElementException e) {
-                        //end reached
                     }
                 }
                 try (IFileBufferCacheResult<V> serializingCollection = getResultCached(READ_RANGE_VALUES_REVERSE, value,
@@ -596,12 +629,17 @@ public class TimeSeriesLookupStorageCache<K, V> {
 
     private IFileBufferCacheResult<V> getResultCached(final String method, final MemoryFileSummary summary,
             final ILock readLock) {
+        resultCacheLookupCount++;
         //        return FileBufferCache.getResult(hashKey, summary, newResult(method, summary, readLock));
-        return resultCache.get(new ResultCacheKey(summary, newResult(method, summary, readLock)));
+        return resultCache.get(new ResultCacheKey(this, method, summary, readLock));
     }
 
     private void preloadResultCached(final String method, final MemoryFileSummary summary, final ILock readLock) {
-        FileBufferCache.preloadResult(hashKey, summary, newResult(method, summary, readLock));
+        final ResultCacheKey key = new ResultCacheKey(this, method, summary, readLock);
+        if (resultCache.getIfPresent(key) != null) {
+            return;
+        }
+        FileBufferCache.preloadResult(hashKey, summary, readLock, key);
     }
 
     private IFileBufferSource<V> newResult(final String method, final MemoryFileSummary summary, final ILock readLock) {
@@ -748,8 +786,27 @@ public class TimeSeriesLookupStorageCache<K, V> {
         clearCaches();
     }
 
+    /**
+     * Full reset: the payload entries in FileBufferCache and the per-key result cache are dropped along with all
+     * metadata/lookup state. Call on deleteAll/deleteRange, or after a publish that rewrote the chain or replaced its tail
+     * record (the payload summaries those cached entries name are then gone).
+     */
     public void clearCaches() {
         FileBufferCache.remove(hashKey);
+        resultCache.invalidateAll();
+        invalidateMetadataAndLookups();
+    }
+
+    /**
+     * Invalidation after an append-only delta publish: the summaries already cached in FileBufferCache and this cache's
+     * resultCache stay valid under their unchanged keys, so only the range/key list, boundary values, size, positional
+     * lookup caches and the lookup table delegate are cleared and the new generation becomes visible.
+     */
+    public void clearCachesAfterAppend() {
+        invalidateMetadataAndLookups();
+    }
+
+    private void invalidateMetadataAndLookups() {
         allRangeKeysInitLock.lock();
         try {
             cachedAllRangeKeys.set(null);
@@ -828,6 +885,36 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
     }
 
+    /**
+     * Resolves the position of the latest value at or before [date] together with that value from one loaded
+     * segment result. A summary before the first value falls back to index zero and the first value (the same fallback
+     * as {@link #latestValueIndexLookup(FDate)} followed by {@link #getLatestValue(long)}), and an empty range answers
+     * index {@code -1} with a null value.
+     */
+    public IndexedValue<V> getLatestValueIndexAndValue(final FDate date) {
+        final MemoryFileSummary summary = getLatestRangeKey(date);
+        if (summary == null) {
+            return new IndexedValue<>(-1L, null);
+        }
+        try (IFileBufferCacheResult<V> result = getResultCached("latestValueLookupCache.loadValue", summary,
+                DisabledLock.INSTANCE)) {
+            final int latestValueIndex = result.getLatestValueIndex(extractEndTime, date);
+            if (latestValueIndex == -1) {
+                final V firstValue = getFirstValue();
+                if (firstValue != null) {
+                    return new IndexedValue<>(0L, firstValue);
+                }
+                return new IndexedValue<>(-1L, null);
+            }
+            final long combinedIndex = summary.getPrecedingValueCount() + latestValueIndex;
+            final V latestValue = result.getLatestValue(latestValueIndex);
+            if (latestValue == null) {
+                return new IndexedValue<>(combinedIndex, getFirstValue());
+            }
+            return new IndexedValue<>(combinedIndex, latestValue);
+        }
+    }
+
     private V getLatestValueByValue(final FDate date) {
         final int version = directoryHashKey.getDirectoryHashKeyVersion().getVersion();
         final int indexNumber = memoryFileLookupTable.getCurrentIndexNumber();
@@ -886,7 +973,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
         try (ICloseableIterator<MemoryFileSummary> fileIterator = readRangeFiles(from, to, DisabledLock.INSTANCE, null)
                 .iterator()) {
             boolean first = true;
-            while (true) {
+            while (fileIterator.hasNext()) {
                 final MemoryFileSummary summary = fileIterator.next();
                 if (first) {
                     first = false;
@@ -903,8 +990,6 @@ public class TimeSeriesLookupStorageCache<K, V> {
                     }
                 }
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
         return size;
     }
@@ -945,12 +1030,17 @@ public class TimeSeriesLookupStorageCache<K, V> {
         if (date.isBeforeOrEqualToNotNullSafe(firstTime)) {
             return firstValue;
         } else {
-            final long valueIndex = previousValueIndexLookupCache.get(new RangeShiftUnitsKey(date, shiftBackUnits));
-            return getLatestValue(valueIndex);
+            final IndexedValue<V> valueIndex = previousValueIndexLookupCache
+                    .get(new RangeShiftUnitsKey(date, shiftBackUnits));
+            final V value = valueIndex.getValue();
+            if (value != null) {
+                return value;
+            }
+            return getLatestValue(valueIndex.getIndex());
         }
     }
 
-    private long previousValueIndexLookup(final FDate date, final int shiftBackUnits) {
+    private IndexedValue<V> previousValueIndexLookup(final FDate date, final int shiftBackUnits) {
         final AShiftBackUnitsLoopLongIndex<V> shiftBackLoop = new AShiftBackUnitsLoopLongIndex<V>(date,
                 shiftBackUnits) {
             @Override
@@ -974,7 +1064,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
             }
         };
         shiftBackLoop.loop();
-        return shiftBackLoop.getPrevValueIndex();
+        return new IndexedValue<>(shiftBackLoop.getPrevValueIndex(), shiftBackLoop.getPrevValue());
     }
 
     private V getPreviousValueByValue(final FDate date, final int shiftBackUnits) {
@@ -1032,12 +1122,17 @@ public class TimeSeriesLookupStorageCache<K, V> {
         if (date.isAfterOrEqualToNotNullSafe(lastTime)) {
             return lastValue;
         } else {
-            final long valueIndex = nextValueIndexLookupCache.get(new RangeShiftUnitsKey(date, shiftForwardUnits));
-            return getLatestValue(valueIndex);
+            final IndexedValue<V> valueIndex = nextValueIndexLookupCache
+                    .get(new RangeShiftUnitsKey(date, shiftForwardUnits));
+            final V value = valueIndex.getValue();
+            if (value != null) {
+                return value;
+            }
+            return getLatestValue(valueIndex.getIndex());
         }
     }
 
-    private long nextValueIndexLookup(final FDate date, final int shiftForwardUnits) {
+    private IndexedValue<V> nextValueIndexLookup(final FDate date, final int shiftForwardUnits) {
         final AShiftForwardUnitsLoopLongIndex<V> shiftForwardLoop = new AShiftForwardUnitsLoopLongIndex<V>(date,
                 shiftForwardUnits) {
             @Override
@@ -1061,7 +1156,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
             }
         };
         shiftForwardLoop.loop();
-        return shiftForwardLoop.getNextValueIndex();
+        return new IndexedValue<>(shiftForwardLoop.getNextValueIndex(), shiftForwardLoop.getNextValue());
     }
 
     private V getNextValueByValue(final FDate date, final int shiftForwardUnits) {
@@ -1516,17 +1611,54 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
     }
 
-    @SuppressWarnings("rawtypes")
-    static final class ResultCacheKey {
+    /**
+     * The resolved position and the value already loaded for it, so a caller can answer both from one result load.
+     */
+    public static final class IndexedValue<_V> {
+        private final long index;
+        private final _V value;
 
+        public IndexedValue(final long index, final _V value) {
+            this.index = index;
+            this.value = value;
+        }
+
+        public long getIndex() {
+            return index;
+        }
+
+        public _V getValue() {
+            return value;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    static final class ResultCacheKey implements Supplier<IFileBufferSource> {
+
+        private final TimeSeriesLookupStorageCache cache;
+        private final String method;
         private final MemoryFileSummary summary;
-        private final IFileBufferSource source;
+        private final ILock readLock;
+        private IFileBufferSource source;
         private final int hashCode;
 
-        ResultCacheKey(final MemoryFileSummary summary, final IFileBufferSource source) {
+        ResultCacheKey(final TimeSeriesLookupStorageCache cache, final String method, final MemoryFileSummary summary,
+                final ILock readLock) {
+            this.cache = cache;
+            this.method = method;
             this.summary = summary;
-            this.source = source;
+            this.readLock = readLock;
             this.hashCode = Objects.hashCode(ResultCacheKey.class, summary);
+        }
+
+        ResultCacheKey(final MemoryFileSummary summary, final IFileBufferSource source) {
+            this(null, null, summary, null);
+            this.source = source;
+        }
+
+        @Override
+        public IFileBufferSource get() {
+            return getSource();
         }
 
         public MemoryFileSummary getSummary() {
@@ -1534,6 +1666,9 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
 
         public IFileBufferSource getSource() {
+            if (source == null) {
+                source = cache.newResult(method, summary, readLock);
+            }
             return source;
         }
 

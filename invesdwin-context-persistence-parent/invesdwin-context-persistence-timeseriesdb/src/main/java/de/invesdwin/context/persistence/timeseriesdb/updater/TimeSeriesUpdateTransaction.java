@@ -320,7 +320,7 @@ public class TimeSeriesUpdateTransaction<V> implements ISafeCloseable {
         summariesCopy.closeWithEmptyWrite();
         final ITimeSeriesMemoryFileLookupTable memoryFileLookupTable = parent.getMemoryFileLookupTable();
         final ICloseableIterator<MemoryFileSummary> iterator = summariesCopy.iterator();
-        memoryFileLookupTable.put(iterator);
+        final boolean rewroteChain = memoryFileLookupTable.put(iterator);
         publishes++;
         lastPublishedSummary = prevSummary;
         if (prevSummary != null) {
@@ -329,7 +329,14 @@ public class TimeSeriesUpdateTransaction<V> implements ISafeCloseable {
         summariesCopy.clear();
         summaries = null;
         stagedSegmentCount = 0;
-        parent.clearCaches();
+        //a delta append leaves every payload summary the previous generation named untouched, so the FileBufferCache and
+        //per-key result cache entries under those summaries stay valid; a rewrite/replacement names its payloads anew
+        //and must purge them
+        if (rewroteChain) {
+            parent.clearCaches();
+        } else {
+            parent.clearCachesAfterAppend();
+        }
         touchUpdateMarker(parent.getDirectoryHashKey().getDirectoryHashKeyVersion());
         return true;
     }

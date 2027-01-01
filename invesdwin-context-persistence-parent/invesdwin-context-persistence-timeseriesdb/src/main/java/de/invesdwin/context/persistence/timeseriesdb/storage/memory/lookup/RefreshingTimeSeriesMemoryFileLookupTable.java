@@ -40,8 +40,8 @@ public class RefreshingTimeSeriesMemoryFileLookupTable<V> implements ITimeSeries
     }
 
     @Override
-    public void put(final ICloseableIterator<MemoryFileSummary> summaries) {
-        getDelegate().put(summaries);
+    public boolean put(final ICloseableIterator<MemoryFileSummary> summaries) {
+        return getDelegate().put(summaries);
     }
 
     @Override

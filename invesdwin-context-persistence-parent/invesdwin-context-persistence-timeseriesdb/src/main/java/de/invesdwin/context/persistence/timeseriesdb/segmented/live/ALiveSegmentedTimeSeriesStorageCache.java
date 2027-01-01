@@ -343,32 +343,7 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
         }
     }
 
-    private V getPreviousValueByIndex(final FDate date, final int shiftBackUnits) {
-        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
-        if (liveSegmentCopy == null) {
-            //no live segment, go with historical
-            return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
-        } else if (liveSegmentCopy.getSegmentedKey().getSegment().getFrom().isAfterNotNullSafe(date)) {
-            //live segment is after requested range, go with historical
-            return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
-        } else {
-            final ShiftBackUnitsLoop<V> shiftBackLoop = new ShiftBackUnitsLoop<>(date, shiftBackUnits,
-                    historicalSegmentTable::extractEndTime);
-            final ICloseableIterable<V> rangeValuesReverse = readRangeValuesReverse(date, null, DisabledLock.INSTANCE,
-                    file -> {
-                        final boolean skip = shiftBackLoop.getPrevValue() != null
-                                && file.getValueCount() < shiftBackLoop.getShiftBackRemaining();
-                        if (skip) {
-                            shiftBackLoop.skip(file.getValueCount());
-                        }
-                        return skip;
-                    });
-            shiftBackLoop.loop(rangeValuesReverse);
-            return shiftBackLoop.getPrevValue();
-        }
-    }
-
-    private V getPreviousValueByValue(final FDate date, final int shiftBackUnits) {
+    protected V getPreviousValueByIndex(final FDate date, final int shiftBackUnits) {
         final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
         if (liveSegmentCopy == null) {
             //no live segment, go with historical
@@ -378,26 +353,44 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
             return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
         } else {
             //use both segments
-            final MutableReference<V> previousValue = new MutableReference<>();
-            final MutableInt shiftBackRemaining = new MutableInt(shiftBackUnits);
-            try (ICloseableIterator<V> rangeValuesReverse = readRangeValuesReverse(date, null, DisabledLock.INSTANCE,
-                    file -> {
-                        final boolean skip = previousValue.get() != null
-                                && file.getValueCount() < shiftBackRemaining.intValue();
-                        if (skip) {
-                            shiftBackRemaining.subtract(file.getValueCount());
-                        }
-                        return skip;
-                    }).iterator()) {
-                while (shiftBackRemaining.intValue() >= 0) {
-                    previousValue.set(rangeValuesReverse.next());
-                    shiftBackRemaining.decrement();
-                }
-            } catch (final NoSuchElementException e) {
-                //ignore
-            }
-            return previousValue.get();
+            return getPreviousValueFromLiveAndHistoricalRange(date, shiftBackUnits);
         }
+    }
+
+    protected V getPreviousValueByValue(final FDate date, final int shiftBackUnits) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
+            //no live segment, go with historical mode
+            return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
+        } else if (liveSegmentCopy.getSegmentedKey().getSegment().getFrom().isAfterNotNullSafe(date)) {
+            //live segment is after requested range, go with historical mode
+            return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
+        } else {
+            //use both segments
+            return getPreviousValueFromLiveAndHistoricalRange(date, shiftBackUnits);
+        }
+    }
+
+    /**
+     * Reverse scan over the mixed live and historical range. Both lookup modes share it, but only for this mixed
+     * branch: historical-only queries stay routed through the historical table so the requested lookup mode (Value
+     * versus Index) is honored and Value reads never initialize an unavailable index. The shift-back loop applies
+     * the duplicate-timestamp rule when shiftBackUnits is one.
+     */
+    private V getPreviousValueFromLiveAndHistoricalRange(final FDate date, final int shiftBackUnits) {
+        final ShiftBackUnitsLoop<V> shiftBackLoop = new ShiftBackUnitsLoop<>(date, shiftBackUnits,
+                historicalSegmentTable::extractEndTime);
+        final ICloseableIterable<V> rangeValuesReverse = readRangeValuesReverse(date, null, DisabledLock.INSTANCE,
+                file -> {
+                    final boolean skip = shiftBackLoop.getPrevValue() != null
+                            && file.getValueCount() < shiftBackLoop.getShiftBackRemaining();
+                    if (skip) {
+                        shiftBackLoop.skip(file.getValueCount());
+                    }
+                    return skip;
+                });
+        shiftBackLoop.loop(rangeValuesReverse);
+        return shiftBackLoop.getPrevValue();
     }
 
     public V getNextValue(final FDate date, final int shiftForwardUnits) {

@@ -5,14 +5,15 @@ import java.io.IOException;
 import java.lang.ref.SoftReference;
 import java.util.ArrayList;
 import java.util.Iterator;
-import java.util.Map.Entry;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -65,6 +66,12 @@ public final class FileBufferCache {
 
     private static final AsyncLoadingCache<ResultCacheKey, SoftReference<IFileBufferCacheResult>> RESULT_CACHE;
     private static final LoadingCache<FileCacheKey, IMemoryMappedFile> FILE_CACHE;
+    private static final Map<String, Set<ResultCacheKey>> RESULT_KEYS_BY_HASH_KEY = ILockCollectionFactory
+            .getInstance(true)
+            .newConcurrentMap();
+    private static final Map<String, Set<FileCacheKey>> FILE_KEYS_BY_HASH_KEY = ILockCollectionFactory
+            .getInstance(true)
+            .newConcurrentMap();
 
     private static final IObjectPool<ArrayList> LIST_POOL = new AgronaObjectPool<ArrayList>(
             () -> new ArrayList<>(ATimeSeriesUpdater.DEFAULT_BATCH_FLUSH_INTERVAL),
@@ -97,6 +104,8 @@ public final class FileBufferCache {
             public void reinitializationStarted() {
                 RESULT_CACHE.asMap().clear();
                 FILE_CACHE.asMap().clear();
+                RESULT_KEYS_BY_HASH_KEY.clear();
+                FILE_KEYS_BY_HASH_KEY.clear();
             }
         });
     }
@@ -105,18 +114,43 @@ public final class FileBufferCache {
 
     private static void resultCache_onRemoval(final ResultCacheKey key,
             final SoftReference<IFileBufferCacheResult> valueHolder, final RemovalCause cause) {
+        removeResultKeyIndex(key);
         if (valueHolder == null) {
             return;
         }
         final IFileBufferCacheResult value = valueHolder.get();
         if (value instanceof ArrayFileBufferCacheResult) {
             final ArrayFileBufferCacheResult cValue = (ArrayFileBufferCacheResult) value;
-            if (cValue.isUsed() && cValue.getRefCount().get() == 0) {
-                final ArrayList arrayList = cValue.getList();
-                arrayList.clear();
-                LIST_POOL.returnObject(arrayList);
-            }
+            //this cache is the constructor owner; release it AFTER the valueHolder lookup so a collected soft reference
+            //does not double-release, and BEFORE the zero check so the list pools only when both cache owners and all
+            //active iterators are done
+            cValue.releaseReference();
         }
+    }
+
+    /**
+     * Returns the cleared list to {@link #LIST_POOL} exactly once when the last reference was released and the result had
+     * been used through an iterator. Called from the result's reference release, whichever owner (this cache, the per-key
+     * result cache or the last iterator) drove the count to zero.
+     */
+    static void poolResultIfUnused(final ArrayFileBufferCacheResult result) {
+        if (!result.isUsed() || !result.claimPoolList()) {
+            return;
+        }
+        final ArrayList arrayList = result.getListForPooling();
+        arrayList.clear();
+        LIST_POOL.returnObject(arrayList);
+    }
+
+    /**
+     * Atomically acquires one owner reference on an array result for a consumer cache. Returns false when the result
+     * already reached zero or its list was pooled, so callers must reload instead of resurrecting it.
+     */
+    public static boolean acquireResultOwnerReference(final IFileBufferCacheResult result) {
+        if (result instanceof ArrayFileBufferCacheResult) {
+            return ((ArrayFileBufferCacheResult) result).acquireReference();
+        }
+        return true;
     }
 
     private static SoftReference resultCache_load(final ResultCacheKey key) throws Exception {
@@ -160,6 +194,10 @@ public final class FileBufferCache {
 
     private static void fileCache_onRemoval(final FileCacheKey key, final IMemoryMappedFile value,
             final RemovalCause cause) {
+        removeFileKeyIndex(key);
+        if (value == null) {
+            return;
+        }
         synchronized (value.getRefCountLock()) {
             if (value.getRefCount() == 0) {
                 //close directly if possible if not in use
@@ -180,42 +218,56 @@ public final class FileBufferCache {
         }
     }
 
-    public static void remove(final String hashKey) {
-        resultCache_remove(hashKey);
-        fileCache_remove(hashKey);
+    private static Set<ResultCacheKey> resultKeysFor(final String hashKey) {
+        return RESULT_KEYS_BY_HASH_KEY.computeIfAbsent(hashKey, k -> ConcurrentHashMap.newKeySet());
     }
 
-    private static void resultCache_remove(final String hashKey) {
-        final Set<Entry<ResultCacheKey, CompletableFuture<SoftReference<IFileBufferCacheResult>>>> entries = RESULT_CACHE
-                .asMap()
-                .entrySet();
-        final Iterator<Entry<ResultCacheKey, CompletableFuture<SoftReference<IFileBufferCacheResult>>>> iterator = entries
-                .iterator();
-        try {
-            while (true) {
-                final Entry<ResultCacheKey, CompletableFuture<SoftReference<IFileBufferCacheResult>>> next = iterator
-                        .next();
-                if (next.getKey().getHashKey().equals(hashKey)) {
-                    iterator.remove();
-                }
+    private static Set<FileCacheKey> fileKeysFor(final String hashKey) {
+        return FILE_KEYS_BY_HASH_KEY.computeIfAbsent(hashKey, k -> ConcurrentHashMap.newKeySet());
+    }
+
+    private static void removeResultKeyIndex(final ResultCacheKey key) {
+        if (key == null) {
+            return;
+        }
+        final String hashKey = key.getHashKey();
+        final Set<ResultCacheKey> keys = RESULT_KEYS_BY_HASH_KEY.get(hashKey);
+        if (keys != null) {
+            keys.remove(key);
+            if (keys.isEmpty()) {
+                RESULT_KEYS_BY_HASH_KEY.remove(hashKey, keys);
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
         }
     }
 
-    private static void fileCache_remove(final String hashKey) {
-        final Set<Entry<FileCacheKey, IMemoryMappedFile>> entries = FILE_CACHE.asMap().entrySet();
-        final Iterator<Entry<FileCacheKey, IMemoryMappedFile>> iterator = entries.iterator();
-        try {
-            while (true) {
-                final Entry<FileCacheKey, IMemoryMappedFile> next = iterator.next();
-                if (next.getKey().getHashKey().equals(hashKey)) {
-                    iterator.remove();
-                }
+    private static void removeFileKeyIndex(final FileCacheKey key) {
+        if (key == null) {
+            return;
+        }
+        final String hashKey = key.getHashKey();
+        final Set<FileCacheKey> keys = FILE_KEYS_BY_HASH_KEY.get(hashKey);
+        if (keys != null) {
+            keys.remove(key);
+            if (keys.isEmpty()) {
+                FILE_KEYS_BY_HASH_KEY.remove(hashKey, keys);
             }
-        } catch (final NoSuchElementException e) {
-            //end reached
+        }
+    }
+
+    public static void remove(final String hashKey) {
+        final Set<ResultCacheKey> resultKeys = RESULT_KEYS_BY_HASH_KEY.remove(hashKey);
+        if (resultKeys != null) {
+            final ConcurrentMap<ResultCacheKey, ?> asMap = RESULT_CACHE.asMap();
+            for (final ResultCacheKey key : resultKeys) {
+                asMap.remove(key);
+            }
+        }
+        final Set<FileCacheKey> fileKeys = FILE_KEYS_BY_HASH_KEY.remove(hashKey);
+        if (fileKeys != null) {
+            final ConcurrentMap<FileCacheKey, IMemoryMappedFile> asMap = FILE_CACHE.asMap();
+            for (final FileCacheKey key : fileKeys) {
+                asMap.remove(key);
+            }
         }
     }
 
@@ -227,6 +279,7 @@ public final class FileBufferCache {
                 return getResultNoCache(source);
             }
             final ResultCacheKey key = new ResultCacheKey(hashKey, summary, source);
+            resultKeysFor(hashKey).add(key);
             final ConcurrentMap<ResultCacheKey, ?> asMap = RESULT_CACHE.asMap();
             if (MemoryLimit.isMemoryLimitReached() && !asMap.containsKey(key)) {
                 if (!MemoryLimit.maybeClearCacheUnchecked(FileBufferCache.class, "RESULT_CACHE", RESULT_CACHE,
@@ -303,6 +356,7 @@ public final class FileBufferCache {
             final boolean closeAllowed) {
         if (TimeSeriesProperties.FILE_BUFFER_CACHE_MMAP_ENABLED) {
             final FileCacheKey key = new FileCacheKey(hashKey, new File(memoryFilePath), closeAllowed);
+            fileKeysFor(hashKey).add(key);
             final IMemoryMappedFile value = FILE_CACHE.get(key);
             return value;
         } else {
@@ -312,17 +366,22 @@ public final class FileBufferCache {
 
     public static <T> void preloadResult(final String hashKey, final MemoryFileSummary summary,
             final IFileBufferSource source) {
+        preloadResult(hashKey, summary, source.getReadLock(), () -> source);
+    }
+
+    public static <T> void preloadResult(final String hashKey, final MemoryFileSummary summary, final ILock readLock,
+            final Supplier<IFileBufferSource> sourceSupplier) {
         if (PRELOAD_EXECUTOR == null) {
             return;
         }
         if (PRELOAD_EXECUTOR.getPendingCount() > 3) {
             return;
         }
-        if (source.getReadLock().isLocked()) {
+        if (readLock.isLocked()) {
             //prevent async deadlock when write lock is active
             return;
         }
-        PRELOAD_EXECUTOR.execute(() -> getResult(hashKey, summary, source));
+        PRELOAD_EXECUTOR.execute(() -> getResult(hashKey, summary, sourceSupplier.get()));
     }
 
     static final class ResultCacheKey {

@@ -25,4 +25,6 @@ public interface ITimeSeriesSegmentStatusTable {
 
     Entry<TimeRange, SegmentStatus> getLatest(TimeRange timeRange);
 
+    long getRevision();
+
 }

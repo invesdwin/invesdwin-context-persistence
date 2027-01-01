@@ -19,6 +19,8 @@ public class RefreshingTimeSeriesSegmentStatusTable implements ITimeSeriesSegmen
     private final ITimeSeriesDirectoryHashKeyVersion directoryVersion;
     private final MutableSoftReference<VersionedTimeSeriesSegmentStatusTable> delegateRef = new MutableSoftReference<VersionedTimeSeriesSegmentStatusTable>(
             null);
+    private long revisionOffset;
+    private ITimeSeriesSegmentStatusTable revisionDelegate;
 
     public RefreshingTimeSeriesSegmentStatusTable(
             final ITimeSeriesDirectoryHashKeyVersionData directoryHashKeyVersionSegmentStatus) {
@@ -69,6 +71,20 @@ public class RefreshingTimeSeriesSegmentStatusTable implements ITimeSeriesSegmen
     @Override
     public void delete(final TimeRange segment) {
         getDelegate().delete(segment);
+    }
+
+    @Override
+    public long getRevision() {
+        final ITimeSeriesSegmentStatusTable delegate = getDelegate();
+        synchronized (this) {
+            if (revisionDelegate != delegate) {
+                if (revisionDelegate != null) {
+                    revisionOffset += revisionDelegate.getRevision() + 1L;
+                }
+                revisionDelegate = delegate;
+            }
+            return revisionOffset + delegate.getRevision();
+        }
     }
 
     @Override

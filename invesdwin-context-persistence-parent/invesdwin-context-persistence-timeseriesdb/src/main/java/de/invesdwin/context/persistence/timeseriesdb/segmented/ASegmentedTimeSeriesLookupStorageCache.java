@@ -3,9 +3,12 @@ package de.invesdwin.context.persistence.timeseriesdb.segmented;
 import de.invesdwin.util.concurrent.lock.ILock;
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
@@ -34,7 +37,6 @@ import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCach
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesLookupStorageCache.InconsistencyReason;
 import de.invesdwin.context.persistence.timeseriesdb.TimeSeriesProperties;
 import de.invesdwin.context.persistence.timeseriesdb.UpdateAttemptVerdict;
-import de.invesdwin.context.persistence.timeseriesdb.buffer.FileBufferCache;
 import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.ITimeSeriesDirectoryHashKey;
 import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.TimeSeriesDirectoryHashKey;
 import de.invesdwin.context.persistence.timeseriesdb.directory.hashkey.version.data.TimeSeriesDirectoryHashKeyVersionData;
@@ -109,7 +111,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     private volatile boolean closed;
     private volatile Optional<V> cachedFirstValue;
     private volatile Optional<V> cachedLastValue;
-    private volatile long cachedSize = -1L;
     private volatile Optional<FDate> cachedPrevLastAvailableSegmentToWithoutLive;
     private volatile Optional<FDate> cachedPrevLastAvailableSegmentToWithLive;
     /**
@@ -238,7 +239,9 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     private final Map<SegmentedKey<K>, Future<?>> segmentedKey_maybeInitSegmentAsyncFuture = ILockCollectionFactory
             .getInstance(true)
             .newConcurrentMap();
-    private volatile int lastResetIndex = 0;
+    private final AtomicInteger lastResetIndex = new AtomicInteger();
+    private volatile SegmentCountSnapshot segmentCountSnapshot;
+    private final Object segmentCountSnapshotLock = new Object();
 
     public ASegmentedTimeSeriesLookupStorageCache(final ASegmentedTimeSeriesDB<K, V>.SegmentedTable segmentedTable,
             final SegmentedTimeSeriesStorage storage, final K key, final String hashKey) {
@@ -285,6 +288,12 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         if (lastAvailableSegmentTo == null) {
             return EmptyCloseableIterable.getInstance();
         }
+        return readRangeValues(from, to, readLock, skipFileFunction, firstAvailableSegmentFrom, lastAvailableSegmentTo);
+    }
+
+    private ICloseableIterable<V> readRangeValues(final FDate from, final FDate to, final ILock readLock,
+            final ISkipMemoryFileSummaryFunction skipFileFunction, final FDate firstAvailableSegmentFrom,
+            final FDate lastAvailableSegmentTo) {
         //adjust dates directly to prevent unnecessary segment calculations
         final FDate adjFrom = FDates.max(from, firstAvailableSegmentFrom);
         final FDate adjTo = FDates.min(to, lastAvailableSegmentTo);
@@ -299,7 +308,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                     @Override
                     public ICloseableIterator<V> iterator() {
                         final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, value);
-                        maybeInitSegment(segmentedKey);
+                        maybeInitSegment(segmentedKey, firstAvailableSegmentFrom, lastAvailableSegmentTo);
                         final FDate segmentAdjFrom = FDates.max(adjFrom, value.getFrom());
                         final FDate segmentAdjTo = FDates.min(adjTo, value.getTo());
                         final ILock compositeReadLock = Locks.newCompositeLock(readLock,
@@ -396,17 +405,24 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     protected abstract ISegmentFinder getSegmentFinder(K key);
 
     public void maybeInitSegment(final SegmentedKey<K> segmentedKey) {
+        maybeInitSegment(segmentedKey, null, null);
+    }
+
+    /**
+     * Range callers that already resolved the availability bounds pass them so segment initialization and its validity
+     * check do not recompute the boundary getters per candidate segment.
+     */
+    public void maybeInitSegment(final SegmentedKey<K> segmentedKey, final FDate firstAvailableSegmentFrom,
+            final FDate lastAvailableSegmentTo) {
         if (DatabaseThreads.isThreadBlockingUpdateDatabaseDisabled()) {
-            maybeInitSegmentAsync(segmentedKey);
+            maybeInitSegmentAsync(segmentedKey, firstAvailableSegmentFrom, lastAvailableSegmentTo);
         } else {
-            maybeInitSegmentSync(segmentedKey, source);
+            maybeInitSegmentSync(segmentedKey, source, firstAvailableSegmentFrom, lastAvailableSegmentTo);
         }
     }
 
-    private boolean maybeInitSegmentAsync(final SegmentedKey<K> segmentedKey) {
-        if (!assertValidSegment(segmentedKey)) {
-            return false;
-        }
+    private boolean maybeInitSegmentAsync(final SegmentedKey<K> segmentedKey, final FDate firstAvailableSegmentFrom,
+            final FDate lastAvailableSegmentTo) {
         //1. check segment status in series storage
         final IReadWriteLock segmentTableLock = segmentedTable.getTableLock(segmentedKey);
         final ILock segmentReadLock = segmentTableLock.readLock();
@@ -423,6 +439,9 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         }
         //2. if not existing or false, set status to false -> start segment update -> after update set status to true
         if (status == null || status == SegmentStatus.INITIALIZING) {
+            if (!assertValidSegment(segmentedKey, firstAvailableSegmentFrom, lastAvailableSegmentTo)) {
+                return false;
+            }
             Future<?> future = segmentedKey_maybeInitSegmentAsyncFuture.get(segmentedKey);
             final String reason;
             if (future == null || future.isDone()) {
@@ -437,7 +456,8 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                             //abort when shutting down
                             return;
                         }
-                        maybeInitSegmentSync(segmentedKey, source);
+                        maybeInitSegmentSync(segmentedKey, source, firstAvailableSegmentFrom,
+                                lastAvailableSegmentTo);
                     } catch (final Throwable t) {
                         throw Err.process(t);
                     } finally {
@@ -472,13 +492,24 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
     public boolean maybeInitSegmentSync(final SegmentedKey<K> segmentedKey,
             final Function<SegmentedKey<K>, ICloseableIterable<? extends V>> source) {
-        if (!assertValidSegment(segmentedKey)) {
-            return false;
-        }
+        return maybeInitSegmentSync(segmentedKey, source, null, null);
+    }
+
+    /**
+     * Same as {@link #maybeInitSegmentSync(SegmentedKey, Function)} with availability bounds already resolved by the
+     * caller's range walk, so complete segments skip the check entirely and uninitialized segments avoid recomputing the
+     * boundary getters.
+     */
+    public boolean maybeInitSegmentSync(final SegmentedKey<K> segmentedKey,
+            final Function<SegmentedKey<K>, ICloseableIterable<? extends V>> source,
+            final FDate firstAvailableSegmentFrom, final FDate lastAvailableSegmentTo) {
         //1. check segment status in series storage
         final IReentrantReadWriteLock segmentTableLock = segmentedTable.getTableLock(segmentedKey);
         SegmentStatus status = getSegmentStatusWithReadLock(segmentedKey, segmentTableLock);
         if (status != null && status != SegmentStatus.INITIALIZING) {
+            return false;
+        }
+        if (!assertValidSegment(segmentedKey, firstAvailableSegmentFrom, lastAvailableSegmentTo)) {
             return false;
         }
         /*
@@ -534,9 +565,8 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                         //live convertLiveSegmentToHistorical callers that consume this boolean) and the
                         //blocking read retries against the wiped fresh state instead of being answered with
                         //the segment silently missing. The false branch below stays defensive only.
-                        if (initSegmentWithStatusHandling(segmentedKey, source)) {
-                            onSegmentCompleted(segmentedKey, readRangeValues(segmentedKey.getSegment().getFrom(),
-                                    segmentedKey.getSegment().getTo(), DisabledLock.INSTANCE, null));
+                        if (initSegmentWithStatusHandling(segmentedKey, source, lastAvailableSegmentTo)) {
+                            notifySegmentCompleted(segmentedKey, firstAvailableSegmentFrom, lastAvailableSegmentTo);
                             return true;
                         }
                         return false;
@@ -561,13 +591,30 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         return false;
     }
 
-    private boolean assertValidSegment(final SegmentedKey<K> segmentedKey) {
-        final FDate firstAvailableSegmentFrom = getFirstAvailableSegmentFrom(segmentedKey.getKey());
+    private void notifySegmentCompleted(final SegmentedKey<K> segmentedKey, final FDate firstAvailableSegmentFrom,
+            final FDate lastAvailableSegmentTo) {
+        final ICloseableIterable<V> segmentValues;
+        if (firstAvailableSegmentFrom != null && lastAvailableSegmentTo != null) {
+            segmentValues = readRangeValues(segmentedKey.getSegment().getFrom(),
+                    segmentedKey.getSegment().getTo(), DisabledLock.INSTANCE, null, firstAvailableSegmentFrom,
+                    lastAvailableSegmentTo);
+        } else {
+            segmentValues = readRangeValues(segmentedKey.getSegment().getFrom(),
+                    segmentedKey.getSegment().getTo(), DisabledLock.INSTANCE, null);
+        }
+        onSegmentCompleted(segmentedKey, segmentValues);
+    }
+
+    private boolean assertValidSegment(final SegmentedKey<K> segmentedKey, final FDate capturedFirstAvailableSegmentFrom,
+            final FDate capturedLastAvailableSegmentTo) {
+        final FDate firstAvailableSegmentFrom = capturedFirstAvailableSegmentFrom != null
+                ? capturedFirstAvailableSegmentFrom : getFirstAvailableSegmentFrom(segmentedKey.getKey());
         if (firstAvailableSegmentFrom == null) {
             return false;
         }
-        final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(segmentedKey.getKey(),
-                segmentedKey.getSegment().getTo());
+        final FDate lastAvailableSegmentTo = capturedLastAvailableSegmentTo != null
+                ? capturedLastAvailableSegmentTo
+                : getLastAvailableSegmentTo(segmentedKey.getKey(), segmentedKey.getSegment().getTo());
         if (lastAvailableSegmentTo == null) {
             return false;
         }
@@ -617,7 +664,8 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private boolean initSegmentWithStatusHandling(final SegmentedKey<K> segmentedKey,
-            final Function<SegmentedKey<K>, ICloseableIterable<? extends V>> source) {
+            final Function<SegmentedKey<K>, ICloseableIterable<? extends V>> source,
+            final FDate capturedLastAvailableSegmentTo) {
         //Wipe before the update so that each publish is a replacement and never an append onto files a
         //racing deleteAll may have left in this generation: deleteAll iterates a point-in-time status
         //rangeKeys snapshot, so a segment whose INITIALIZING row lands after that snapshot gets its key
@@ -628,7 +676,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         //and bumps the segment-level version, which the capture below records after it.
         segmentedTable.deleteRange(segmentedKey);
         segmentStatusTable.put(segmentedKey.getSegment(), SegmentStatus.INITIALIZING);
-        maybePrepareForUpdate(segmentedKey.getSegment());
+        maybePrepareForUpdate(segmentedKey.getSegment(), capturedLastAvailableSegmentTo);
         /*
          * Pin the completion publish to the generation this update was computed for (887fc597 idiom:
          * capture the directory version once per operation like the lookup-table read sites do). deleteAll
@@ -926,7 +974,20 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     public ICloseableIterable<V> readRangeValuesReverse(final FDate from, final FDate to, final ILock readLock,
             final ISkipMemoryFileSummaryFunction skipFileFunction) {
         final FDate firstAvailableSegmentFrom = getFirstAvailableSegmentFrom(key);
+        if (firstAvailableSegmentFrom == null) {
+            return EmptyCloseableIterable.getInstance();
+        }
         final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, to);
+        if (lastAvailableSegmentTo == null) {
+            return EmptyCloseableIterable.getInstance();
+        }
+        return readRangeValuesReverse(from, to, readLock, skipFileFunction, firstAvailableSegmentFrom,
+                lastAvailableSegmentTo);
+    }
+
+    private ICloseableIterable<V> readRangeValuesReverse(final FDate from, final FDate to, final ILock readLock,
+            final ISkipMemoryFileSummaryFunction skipFileFunction, final FDate firstAvailableSegmentFrom,
+            final FDate lastAvailableSegmentTo) {
         //adjust dates directly to prevent unnecessary segment calculations
         final FDate adjFrom = FDates.min(from, lastAvailableSegmentTo);
         final FDate adjTo = FDates.max(to, firstAvailableSegmentFrom);
@@ -941,7 +1002,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                     @Override
                     public ICloseableIterator<V> iterator() {
                         final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, value);
-                        maybeInitSegment(segmentedKey);
+                        maybeInitSegment(segmentedKey, firstAvailableSegmentFrom, lastAvailableSegmentTo);
                         final FDate segmentAdjFrom = FDates.min(adjFrom, value.getTo());
                         final FDate segmentAdjTo = FDates.max(adjTo, value.getFrom());
                         final ILock compositeReadLock = Locks.newCompositeLock(readLock,
@@ -1123,7 +1184,6 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private void clearCaches() {
-        FileBufferCache.remove(hashKey);
         cachedFirstValue = null;
         cachedLastValue = null;
         cachedPrevLastAvailableSegmentToWithLive = null;
@@ -1137,13 +1197,88 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
      * index/lookup position caches. Used on segment updates and as part of clearCaches().
      */
     private void clearValueCaches() {
-        cachedSize = -1L;
+        segmentCountSnapshot = null;
         precedingValueCountCache.clear();
         latestSegmentedKeyFromIndexCache.clear();
         latestValueIndexLookupCache.clear();
         nextValueIndexLookupCache.clear();
         previousValueIndexLookupCache.clear();
-        lastResetIndex++;
+        lastResetIndex.incrementAndGet();
+    }
+
+    private static final class SegmentCountSnapshot {
+        private final int resetIndex;
+        private final long statusRevision;
+        private final List<SegmentCountEntry> entries;
+        private final Map<TimeRange, SegmentCountEntry> byRange;
+        private final long completeValueCount;
+
+        private SegmentCountSnapshot(final int resetIndex, final long statusRevision,
+                final List<SegmentCountEntry> entries, final Map<TimeRange, SegmentCountEntry> byRange,
+                final long completeValueCount) {
+            this.resetIndex = resetIndex;
+            this.statusRevision = statusRevision;
+            this.entries = entries;
+            this.byRange = byRange;
+            this.completeValueCount = completeValueCount;
+        }
+
+        private int getResetIndex() {
+            return resetIndex;
+        }
+
+        private long getStatusRevision() {
+            return statusRevision;
+        }
+
+        private List<SegmentCountEntry> getEntries() {
+            return entries;
+        }
+
+        private SegmentCountEntry getEntry(final TimeRange timeRange) {
+            return byRange.get(timeRange);
+        }
+
+        private long getCompleteValueCount() {
+            return completeValueCount;
+        }
+    }
+
+    private static final class SegmentCountEntry {
+        private final TimeRange timeRange;
+        private final boolean complete;
+        private final boolean completeOnly;
+        private final long lookupSize;
+        private final long precedingCompleteValueCount;
+
+        private SegmentCountEntry(final TimeRange timeRange, final boolean complete, final boolean completeOnly,
+                final long lookupSize, final long precedingCompleteValueCount) {
+            this.timeRange = timeRange;
+            this.complete = complete;
+            this.completeOnly = completeOnly;
+            this.lookupSize = lookupSize;
+            this.precedingCompleteValueCount = precedingCompleteValueCount;
+        }
+
+        private TimeRange getTimeRange() {
+            return timeRange;
+        }
+
+        private boolean isComplete() {
+            return complete;
+        }
+
+        private boolean isCompleteOnly() {
+            return completeOnly;
+        }
+
+        private long getLookupSize() {
+            return lookupSize;
+        }
+
+        private long getPrecedingCompleteValueCount() {
+            return precedingCompleteValueCount;
+        }
     }
 
     public long getLatestValueIndex(final FDate pDate) {
@@ -1154,10 +1289,16 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
     private long latestValueIndexLookup(final FDate date) {
         final FDate firstAvailableSegmentFrom = getFirstAvailableSegmentFrom(key);
+        if (firstAvailableSegmentFrom == null) {
+            return -1L;
+        }
         //already adjusted on the outside
         final FDate adjFrom = date;
         final FDate adjTo = firstAvailableSegmentFrom;
         final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, adjFrom);
+        if (lastAvailableSegmentTo == null) {
+            return -1L;
+        }
         final ISegmentFinder segmentFinder = getSegmentFinder(key);
         final ICloseableIterable<TimeRange> segmentsReverse = getSegmentsReverse(segmentFinder,
                 segmentFinder.getDay(adjFrom), segmentFinder.getDay(adjTo), lastAvailableSegmentTo);
@@ -1167,9 +1308,11 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                 final TimeRange segment = it.next();
                 final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, segment);
                 maybeInitSegment(segmentedKey);
-                final long newValueIndex = segmentedTable.getLatestValueIndex(segmentedKey, date);
+                final TimeSeriesLookupStorageCache.IndexedValue<V> newValueIndexAndValue = segmentedTable
+                        .getLatestValueIndexAndValue(segmentedKey, date);
+                final long newValueIndex = newValueIndexAndValue.getIndex();
                 if (newValueIndex != -1L) {
-                    final V newValue = segmentedTable.getLatestValue(segmentedKey, newValueIndex);
+                    final V newValue = newValueIndexAndValue.getValue();
                     final FDate newValueTime = segmentedTable.extractEndTime(newValue);
                     if (newValueTime.isBeforeOrEqualToNotNullSafe(date)) {
                         /*
@@ -1226,10 +1369,16 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         final int indexNumber = 0;
         final SingleValue value = storage.getOrLoad_latestValueLookupTable(hashKey, version, indexNumber, date, () -> {
             final FDate firstAvailableSegmentFrom = getFirstAvailableSegmentFrom(key);
+            if (firstAvailableSegmentFrom == null) {
+                return null;
+            }
             //already adjusted on the outside
             final FDate adjFrom = date;
             final FDate adjTo = firstAvailableSegmentFrom;
             final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, adjFrom);
+            if (lastAvailableSegmentTo == null) {
+                return null;
+            }
             final ISegmentFinder segmentFinder = getSegmentFinder(key);
             final ICloseableIterable<TimeRange> segmentsReverse = getSegmentsReverse(segmentFinder,
                     segmentFinder.getDay(adjFrom), segmentFinder.getDay(adjTo), lastAvailableSegmentTo);
@@ -1295,24 +1444,80 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private IndexedSegmentedKey<K> newLatestSegmentedKeyFromIndex(final long index) {
-        long precedingValueCount = 0;
-        try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
-            while (rangeValues.hasNext()) {
-                final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
-                final SegmentStatus status = row.getValue();
-                if (status == SegmentStatus.COMPLETE) {
-                    final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, row.getKey());
-                    final long combinedValueCount = precedingValueCount
-                            + segmentedTable.getLookupTableCache(segmentedKey).size();
-                    if (combinedValueCount > index) {
-                        return new IndexedSegmentedKey<>(segmentedKey, precedingValueCount);
-                    } else {
-                        precedingValueCount = combinedValueCount;
-                    }
-                }
+        final SegmentCountSnapshot snapshot = getSegmentCountSnapshot();
+        for (final SegmentCountEntry entry : snapshot.getEntries()) {
+            if (!entry.isCompleteOnly()) {
+                continue;
+            }
+            final long combinedValueCount = entry.getPrecedingCompleteValueCount() + entry.getLookupSize();
+            if (combinedValueCount > index) {
+                return new IndexedSegmentedKey<>(
+                        new SegmentedKey<K>(key, entry.getTimeRange()), entry.getPrecedingCompleteValueCount());
             }
         }
         return null;
+    }
+
+    private SegmentCountSnapshot getSegmentCountSnapshot() {
+        int epoch = lastResetIndex.get();
+        long statusRevision = segmentStatusTable.getRevision();
+        SegmentCountSnapshot snapshot = segmentCountSnapshot;
+        if (snapshot != null && snapshot.getResetIndex() == epoch
+                && snapshot.getStatusRevision() == statusRevision) {
+            return snapshot;
+        }
+        synchronized (segmentCountSnapshotLock) {
+            statusRevision = segmentStatusTable.getRevision();
+            snapshot = segmentCountSnapshot;
+            if (snapshot != null && snapshot.getResetIndex() == epoch
+                    && snapshot.getStatusRevision() == statusRevision) {
+                return snapshot;
+            }
+            //A snapshot built while an update/delete moved the reset generation is discarded and rebuilt so a completed,
+            //deleted or reset segment is never served from a mixed scan; the epoch and status revision checks after
+            //the walk close the window between a concurrent clear/external status change and cache publication.
+            while (true) {
+                final SegmentCountSnapshot rebuilt = newSegmentCountSnapshot(epoch, statusRevision);
+                final int observedEpoch = lastResetIndex.get();
+                final long observedStatusRevision = segmentStatusTable.getRevision();
+                if (observedEpoch == epoch && observedStatusRevision == statusRevision) {
+                    segmentCountSnapshot = rebuilt;
+                    return rebuilt;
+                }
+                epoch = observedEpoch;
+                statusRevision = observedStatusRevision;
+            }
+        }
+    }
+
+    private SegmentCountSnapshot newSegmentCountSnapshot(final int resetIndex, final long statusRevision) {
+        final List<SegmentCountEntry> entries = new ArrayList<>();
+        final Map<TimeRange, SegmentCountEntry> byRange = ILockCollectionFactory.getInstance(false).newMap();
+        long precedingCompleteValueCount = 0L;
+        try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
+            while (rangeValues.hasNext()) {
+                final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
+                final TimeRange timeRange = row.getKey();
+                final SegmentStatus status = row.getValue();
+                final boolean complete = status != null && status.isComplete();
+                final boolean completeOnly = status == SegmentStatus.COMPLETE;
+                final long lookupSize;
+                if (complete) {
+                    final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, timeRange);
+                    lookupSize = segmentedTable.getLookupTableCache(segmentedKey).size();
+                } else {
+                    lookupSize = 0L;
+                }
+                final SegmentCountEntry entry = new SegmentCountEntry(timeRange, complete, completeOnly, lookupSize,
+                        precedingCompleteValueCount);
+                entries.add(entry);
+                byRange.put(timeRange, entry);
+                if (completeOnly) {
+                    precedingCompleteValueCount += lookupSize;
+                }
+            }
+        }
+        return new SegmentCountSnapshot(resetIndex, statusRevision, entries, byRange, precedingCompleteValueCount);
     }
 
     public V getPreviousValue(final FDate date, final int shiftBackUnits) {
@@ -1377,6 +1582,9 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     private V getPreviousValueByValue(final FDate date, final int shiftBackUnits) {
         assertShiftUnitsPositiveNonZero(shiftBackUnits);
         final V firstValue = getFirstValue();
+        if (firstValue == null) {
+            return null;
+        }
         final FDate firstTime = segmentedTable.extractEndTime(firstValue);
         if (date.isBeforeOrEqualToNotNullSafe(firstTime)) {
             return firstValue;
@@ -1501,6 +1709,11 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private void maybePrepareForUpdate(final TimeRange segmentToBeInitialized) {
+        maybePrepareForUpdate(segmentToBeInitialized, null);
+    }
+
+    private void maybePrepareForUpdate(final TimeRange segmentToBeInitialized,
+            final FDate capturedLastAvailableSegmentTo) {
         try {
             deleteLock.lockInterruptibly();
         } catch (final InterruptedException e) {
@@ -1516,7 +1729,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
             final FDate prevLastAvailableSegmentTo = getPrevLastAvailableSegmentTo(
                     maxLastAvailableSegmentToWithoutInitializing);
             if (isNewSegmentAtTheEnd(maxLastAvailableSegmentToWithoutInitializing, prevLastAvailableSegmentTo,
-                    segmentToBeInitialized)) {
+                    segmentToBeInitialized, capturedLastAvailableSegmentTo)) {
                 if (prevLastAvailableSegmentTo != null) {
                     storage.deleteRange_latestValueLookupTable(hashKey, prevLastAvailableSegmentTo);
                     storage.deleteRange_nextValueLookupTable(hashKey); //we cannot be sure here about the date since shift keys can be arbitrarily large
@@ -1581,7 +1794,8 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     }
 
     private boolean isNewSegmentAtTheEnd(final FDate maxLastAvailableSegmentToWithoutLive,
-            final FDate prevLastAvailableSegmentTo, final TimeRange segmentToBeInitialized) {
+            final FDate prevLastAvailableSegmentTo, final TimeRange segmentToBeInitialized,
+            final FDate capturedLastAvailableSegmentTo) {
         if (prevLastAvailableSegmentTo == null) {
             return true;
         }
@@ -1589,7 +1803,8 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         if (segmentToBeInitialized == null) {
             lastAvailableSegmentTo = maxLastAvailableSegmentToWithoutLive;
         } else {
-            lastAvailableSegmentTo = getLastAvailableSegmentTo(key, segmentToBeInitialized.getTo());
+            lastAvailableSegmentTo = capturedLastAvailableSegmentTo != null ? capturedLastAvailableSegmentTo
+                    : getLastAvailableSegmentTo(key, segmentToBeInitialized.getTo());
         }
         if (lastAvailableSegmentTo == null) {
             return false;
@@ -1809,34 +2024,27 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
                  * reached from deleteAll and from the size paths), and an exception turned 39 cells of the module's
                  * own segmented-store suites red.
                  */
-                final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, value);
-                if (!isSegmentComplete(segmentedKey)) {
-                    return -1L;
+                final SegmentCountEntry entry = getSegmentCountSnapshot().getEntry(value);
+                if (entry == null) {
+                    //an external status row not in the snapshot range: keep the live completeness read but never build a prefix
+                    final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, value);
+                    if (!isSegmentComplete(segmentedKey)) {
+                        return -1L;
+                    }
+                    precedingValueCount += segmentedTable.getLookupTableCache(segmentedKey).size();
+                } else {
+                    if (!entry.isComplete()) {
+                        return -1L;
+                    }
+                    precedingValueCount += entry.getLookupSize();
                 }
-                precedingValueCount += segmentedTable.getLookupTableCache(segmentedKey).size();
             }
         }
         return precedingValueCount;
     }
 
     public long size() {
-        long cachedSizeCopy = cachedSize;
-        if (cachedSizeCopy == -1L) {
-            long size = 0;
-            try (ICloseableIterator<Entry<TimeRange, SegmentStatus>> rangeValues = segmentStatusTable.range()) {
-                while (rangeValues.hasNext()) {
-                    final Entry<TimeRange, SegmentStatus> row = rangeValues.next();
-                    final SegmentStatus status = row.getValue();
-                    if (status == SegmentStatus.COMPLETE) {
-                        final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, row.getKey());
-                        size += segmentedTable.getLookupTableCache(segmentedKey).size();
-                    }
-                }
-            }
-            cachedSizeCopy = size;
-            cachedSize = cachedSizeCopy;
-        }
-        return cachedSizeCopy;
+        return getSegmentCountSnapshot().getCompleteValueCount();
     }
 
     public long size(final FDate from, final FDate to) {
@@ -1992,7 +2200,7 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
 
         @Override
         protected int getLastResetIndex() {
-            return lastResetIndex;
+            return lastResetIndex.get();
         }
     }
 
