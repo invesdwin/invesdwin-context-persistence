@@ -49,7 +49,11 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     private final Function<FDate, V> liveSegmentLatestValueProvider = new Function<FDate, V>() {
         @Override
         public V apply(final FDate t) {
-            return liveSegment.getLatestValue(t);
+            final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+            if (liveSegmentCopy == null) {
+                return null;
+            }
+            return liveSegmentCopy.getLatestValue(t);
         }
     };
     private final Function<FDate, V> historicalSegmentLatestValueProvider = new Function<FDate, V>() {
@@ -64,7 +68,11 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     private final ToLongFunction<FDate> liveSegmentLatestValueIndexProvider = new ToLongFunction<FDate>() {
         @Override
         public long applyAsLong(final FDate value) {
-            final long latestValueIndex = liveSegment.getLatestValueIndex(value);
+            final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+            if (liveSegmentCopy == null) {
+                return -1L;
+            }
+            final long latestValueIndex = liveSegmentCopy.getLatestValueIndex(value);
             if (latestValueIndex == -1L) {
                 return -1L;
             }
@@ -95,7 +103,8 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     public boolean isEmptyOrInconsistent() {
-        if (liveSegment != null && liveSegment.isEmpty()) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy != null && liveSegmentCopy.isEmpty()) {
             return true;
         }
         return historicalSegmentTable.isEmptyOrInconsistent(key);
@@ -116,10 +125,17 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     public void deleteAll() {
-        if (liveSegment != null) {
-            liveSegment.close();
+        final ILock liveWriteLock = liveSegmentLock.writeLock();
+        liveWriteLock.lock();
+        try {
+            final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+            if (liveSegmentCopy != null) {
+                liveSegmentCopy.close();
+            }
+            liveSegment = null;
+        } finally {
+            liveWriteLock.unlock();
         }
-        liveSegment = null;
         historicalSegmentTable.deleteRange(key);
     }
 
@@ -127,15 +143,18 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
         final V firstHistoricalValue = historicalSegmentTable.getLatestValue(key, FDates.MIN_DATE);
         if (firstHistoricalValue != null) {
             return firstHistoricalValue;
-        } else if (liveSegment != null) {
-            return liveSegment.getFirstValue();
+        }
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy != null) {
+            return liveSegmentCopy.getFirstValue();
         }
         return null;
     }
 
     public V getLastValue() {
-        if (liveSegment != null) {
-            final V lastLiveValue = liveSegment.getLastValue();
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy != null) {
+            final V lastLiveValue = liveSegmentCopy.getLastValue();
             if (lastLiveValue != null) {
                 return lastLiveValue;
             }
@@ -147,13 +166,14 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
             final ISkipMemoryFileSummaryFunction skipFileFunction) {
         readLock.lock();
         try {
-            if (liveSegment == null) {
+            final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+            if (liveSegmentCopy == null) {
                 //no live segment, go with historical
                 final ILock compositeReadLock = Locks.newCompositeLock(readLock,
                         historicalSegmentTable.getTableLock(key).readLock());
                 return historicalSegmentLookupTableCache.readRangeValues(from, to, compositeReadLock, skipFileFunction);
             } else {
-                final FDate liveSegmentFrom = liveSegment.getSegmentedKey().getSegment().getFrom();
+                final FDate liveSegmentFrom = liveSegmentCopy.getSegmentedKey().getSegment().getFrom();
                 if (liveSegmentFrom.isAfter(to)) {
                     //live segment is after requested range, go with historical
                     final ILock compositeReadLock = Locks.newCompositeLock(readLock,
@@ -162,7 +182,7 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
                             skipFileFunction);
                 } else if (liveSegmentFrom.isBeforeOrEqualTo(from)) {
                     //historical segment is before requested range, go with live
-                    return liveSegment.rangeValues(from, to, readLock, skipFileFunction);
+                    return liveSegmentCopy.rangeValues(from, to, readLock, skipFileFunction);
                 } else {
                     //use both segments
                     final ILock compositeReadLock = Locks.newCompositeLock(readLock,
@@ -171,8 +191,8 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
                             .getSegmentedLookupTableCache(key)
                             .readRangeValues(from, liveSegmentFrom.addPicoseconds(-1), compositeReadLock,
                                     skipFileFunction);
-                    final ICloseableIterable<V> liveRangeValues = liveSegment.rangeValues(liveSegmentFrom, to, readLock,
-                            skipFileFunction);
+                    final ICloseableIterable<V> liveRangeValues = liveSegmentCopy.rangeValues(liveSegmentFrom, to,
+                            readLock, skipFileFunction);
                     return new FlatteningIterable<V>(historicalRangeValues, liveRangeValues);
                 }
             }
@@ -185,14 +205,15 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
             final ISkipMemoryFileSummaryFunction skipFileFunction) {
         readLock.lock();
         try {
-            if (liveSegment == null) {
+            final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+            if (liveSegmentCopy == null) {
                 //no live segment, go with historical
                 final ILock compositeReadLock = Locks.newCompositeLock(readLock,
                         historicalSegmentTable.getTableLock(key).readLock());
                 return historicalSegmentLookupTableCache.readRangeValuesReverse(from, to, compositeReadLock,
                         skipFileFunction);
             } else {
-                final FDate liveSegmentFrom = liveSegment.getSegmentedKey().getSegment().getFrom();
+                final FDate liveSegmentFrom = liveSegmentCopy.getSegmentedKey().getSegment().getFrom();
                 if (liveSegmentFrom.isAfter(from)) {
                     //live segment is after requested range, go with historical
                     final ILock compositeReadLock = Locks.newCompositeLock(readLock,
@@ -201,11 +222,11 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
                             skipFileFunction);
                 } else if (liveSegmentFrom.isBeforeOrEqualTo(to)) {
                     //historical segment is before requested range, go with live
-                    return liveSegment.rangeReverseValues(from, to, readLock, skipFileFunction);
+                    return liveSegmentCopy.rangeReverseValues(from, to, readLock, skipFileFunction);
                 } else {
                     //use both segments
-                    final ICloseableIterable<V> liveRangeValues = liveSegment.rangeReverseValues(from, liveSegmentFrom,
-                            readLock, skipFileFunction);
+                    final ICloseableIterable<V> liveRangeValues = liveSegmentCopy.rangeReverseValues(from,
+                            liveSegmentFrom, readLock, skipFileFunction);
                     final ILock compositeReadLock = Locks.newCompositeLock(readLock,
                             historicalSegmentTable.getTableLock(key).readLock());
                     final ICloseableIterable<V> historicalRangeValues = historicalSegmentTable
@@ -221,7 +242,8 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     public V getLatestValue(final FDate date) {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             return historicalSegmentLatestValueProvider.apply(date);
         }
         V latestValue = null;
@@ -247,18 +269,20 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     public V getLatestValue(final long index) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
         if (index < historicalSegmentTable.size(key)) {
             return historicalSegmentTable.getLatestValue(key, index);
-        } else if (liveSegment == null) {
+        } else if (liveSegmentCopy == null) {
             return historicalSegmentTable.getLatestValue(key, FDates.MAX_DATE);
         } else {
             final long liveSegmentIndex = index - historicalSegmentTable.size(key);
-            return liveSegment.getLatestValue(liveSegmentIndex);
+            return liveSegmentCopy.getLatestValue(liveSegmentIndex);
         }
     }
 
     public long getLatestValueIndex(final FDate date) {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             return historicalSegmentLatestValueIndexProvider.applyAsLong(date);
         }
         long latestValueIndex = -1L;
@@ -285,18 +309,20 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     public long size() {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             return historicalSegmentTable.size(key);
         } else {
-            return historicalSegmentTable.size(key) + liveSegment.size();
+            return historicalSegmentTable.size(key) + liveSegmentCopy.size();
         }
     }
 
     public long size(final FDate from, final FDate to) {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             return historicalSegmentTable.size(key, from, to);
         } else {
-            return historicalSegmentTable.size(key, from, to) + liveSegment.size(from, to);
+            return historicalSegmentTable.size(key, from, to) + liveSegmentCopy.size(from, to);
         }
     }
 
@@ -318,10 +344,11 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     protected V getPreviousValueByIndex(final FDate date, final int shiftBackUnits) {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             //no live segment, go with historical
             return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
-        } else if (liveSegment.getSegmentedKey().getSegment().getFrom().isAfterNotNullSafe(date)) {
+        } else if (liveSegmentCopy.getSegmentedKey().getSegment().getFrom().isAfterNotNullSafe(date)) {
             //live segment is after requested range, go with historical
             return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
         } else {
@@ -331,10 +358,11 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     protected V getPreviousValueByValue(final FDate date, final int shiftBackUnits) {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             //no live segment, go with historical mode
             return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
-        } else if (liveSegment.getSegmentedKey().getSegment().getFrom().isAfterNotNullSafe(date)) {
+        } else if (liveSegmentCopy.getSegmentedKey().getSegment().getFrom().isAfterNotNullSafe(date)) {
             //live segment is after requested range, go with historical mode
             return historicalSegmentTable.getPreviousValue(key, date, shiftBackUnits);
         } else {
@@ -383,12 +411,13 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     private V getNextValueByIndex(final FDate date, final int shiftForwardUnits) {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             //no live segment, go with historical
             return historicalSegmentTable.getNextValue(key, date, shiftForwardUnits);
-        } else if (liveSegment.getSegmentedKey().getSegment().getFrom().isBeforeNotNullSafe(date)) {
+        } else if (liveSegmentCopy.getSegmentedKey().getSegment().getFrom().isBeforeNotNullSafe(date)) {
             //live segment is after requested range, go with live
-            final V nextValue = liveSegment.getNextValue(date, shiftForwardUnits);
+            final V nextValue = liveSegmentCopy.getNextValue(date, shiftForwardUnits);
             return nextValue;
         } else {
             //use both segments
@@ -408,12 +437,13 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
     }
 
     private V getNextValueByValue(final FDate date, final int shiftForwardUnits) {
-        if (liveSegment == null) {
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy == null) {
             //no live segment, go with historical
             return historicalSegmentTable.getNextValue(key, date, shiftForwardUnits);
-        } else if (liveSegment.getSegmentedKey().getSegment().getFrom().isBeforeNotNullSafe(date)) {
+        } else if (liveSegmentCopy.getSegmentedKey().getSegment().getFrom().isBeforeNotNullSafe(date)) {
             //live segment is after requested range, go with live
-            final V nextValue = liveSegment.getNextValue(date, shiftForwardUnits);
+            final V nextValue = liveSegmentCopy.getNextValue(date, shiftForwardUnits);
             return nextValue;
         } else {
             //use both segments
@@ -476,25 +506,28 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
                 throw new IllegalStateException("lastAvailableHistoricalSegmentTo [" + lastAvailableHistoricalSegmentTo
                         + "] should be before or equal to liveSegmentFrom [" + segment.getFrom() + "]");
             }
-            if (liveSegment != null
-                    && nextLiveEndTimeKey.isAfterNotNullSafe(liveSegment.getSegmentedKey().getSegment().getTo())) {
+            ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+            if (liveSegmentCopy != null
+                    && nextLiveEndTimeKey.isAfterNotNullSafe(liveSegmentCopy.getSegmentedKey().getSegment().getTo())) {
                 if (!lastAvailableHistoricalSegmentTo
-                        .isBeforeOrEqualToNotNullSafe(liveSegment.getSegmentedKey().getSegment().getTo())) {
+                        .isBeforeOrEqualToNotNullSafe(liveSegmentCopy.getSegmentedKey().getSegment().getTo())) {
                     throw new IllegalStateException(
                             "lastAvailableHistoricalSegmentTo [" + lastAvailableHistoricalSegmentTo
                                     + "] should be before or equal to liveSegmentTo [" + segment.getTo() + "]");
                 }
-                liveSegment.convertLiveSegmentToHistorical();
-                liveSegment.close();
+                liveSegmentCopy.convertLiveSegmentToHistorical();
+                liveSegmentCopy.close();
+                liveSegmentCopy = null;
                 liveSegment = null;
             }
-            if (liveSegment == null) {
+            if (liveSegmentCopy == null) {
                 final SegmentedKey<K> segmentedKey = new SegmentedKey<K>(key, segment);
-                liveSegment = new ReadLockedLiveSegment<K, V>(
+                liveSegmentCopy = new ReadLockedLiveSegment<K, V>(
                         newLiveSegment(segmentedKey, historicalSegmentTable, batchFlushInterval),
                         liveSegmentLock.readLock());
+                liveSegment = liveSegmentCopy;
             }
-            return liveSegment.putNextLiveValue(nextLiveStartTime, nextLiveEndTimeKey, nextLiveValue);
+            return liveSegmentCopy.putNextLiveValue(nextLiveStartTime, nextLiveEndTimeKey, nextLiveValue);
         } finally {
             liveWriteLock.unlock();
         }
@@ -549,8 +582,9 @@ public abstract class ALiveSegmentedTimeSeriesStorageCache<K, V> implements Clos
 
     @Override
     public void close() {
-        if (liveSegment != null) {
-            liveSegment.close();
+        final ReadLockedLiveSegment<K, V> liveSegmentCopy = liveSegment;
+        if (liveSegmentCopy != null) {
+            liveSegmentCopy.close();
         }
     }
 

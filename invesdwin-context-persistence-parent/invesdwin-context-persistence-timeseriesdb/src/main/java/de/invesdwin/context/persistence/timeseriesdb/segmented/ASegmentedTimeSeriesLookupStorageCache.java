@@ -228,12 +228,12 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
             return new LatestValueByIndexCache();
         };
     };
-    @GuardedBy("precedingValueCountCache")
-    private boolean lookupByIndexAvailable;
-    @GuardedBy("precedingValueCountCache")
+    private volatile boolean lookupByIndexAvailable;
+    @GuardedBy("lookupByIndexAvailableLock")
     private Future<?> lookupByIndexAvailableFuture;
-    @GuardedBy("precedingValueCountCache")
+    @GuardedBy("lookupByIndexAvailableLock")
     private long lookupByIndexAvailableFutureLastRunNanos = Instant.DUMMY_NANOS;
+    private final ILock lookupByIndexAvailableLock;
     private volatile boolean lookupByIndexAvailableFutureDisabled;
     private final ILock deleteLock;
     private final Map<SegmentedKey<K>, Future<?>> segmentedKey_maybeInitSegmentAsyncFuture = ILockCollectionFactory
@@ -262,6 +262,8 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         };
         this.deleteLock = Locks.newReentrantLock(ASegmentedTimeSeriesLookupStorageCache.class.getSimpleName() + "_"
                 + segmentedTable.getName() + "_" + hashKey + "_deleteLock");
+        this.lookupByIndexAvailableLock = Locks.newReentrantLock(ASegmentedTimeSeriesLookupStorageCache.class.getSimpleName()
+                + "_" + segmentedTable.getName() + "_" + hashKey + "_lookupByIndexAvailableLock");
     }
 
     public InconsistencyReason getLastInconsistencyReason() {
@@ -1137,7 +1139,13 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     public void deleteAll() {
         lookupByIndexAvailableFutureDisabled = true;
         try {
-            final Future<?> future = lookupByIndexAvailableFuture;
+            final Future<?> future;
+            lookupByIndexAvailableLock.lock();
+            try {
+                future = lookupByIndexAvailableFuture;
+            } finally {
+                lookupByIndexAvailableLock.unlock();
+            }
             if (future != null) {
                 //abort parallel task to prevent write lock from taking too long to be acquired
                 future.cancel(true);
@@ -1888,53 +1896,73 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
         if (lookupByIndexAvailable) {
             return true;
         }
-        synchronized (precedingValueCountCache) {
+        final boolean schedulePossible;
+        lookupByIndexAvailableLock.lock();
+        try {
             if (lookupByIndexAvailable) {
                 return true;
             }
             if (lookupByIndexAvailableFutureDisabled) {
                 return false;
             }
-            if (lookupByIndexAvailableFuture == null || lookupByIndexAvailableFuture.isDone()) {
-                final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, null);
-                if (lastAvailableSegmentTo == null) {
-                    return false;
-                }
-                final long currentNanos = FDateNanos.elapsedNanos();
-                if (TimeSeriesProperties.ACQUIRE_UPDATE_LOCK_TIMEOUT
-                        .isGreaterThanNanos(currentNanos - lookupByIndexAvailableFutureLastRunNanos)) {
-                    return false;
-                }
-                lookupByIndexAvailableFutureLastRunNanos = currentNanos;
-                lookupByIndexAvailableFuture = LOAD_INDEX_EXECUTOR.submit(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            final ISegmentFinder segmentFinder = getSegmentFinder(key);
-                            final TimeRange lastAvailableSegment = segmentFinder.getCacheQueryWithFuture()
-                                    .getValue(lastAvailableSegmentTo.addPicoseconds(-1));
-                            final long prefixValueCount = getPrecedingValueCount(
-                                    new SegmentedKey<K>(key, lastAvailableSegment));
-                            if (prefixValueCount < 0L) {
-                                //-1L is the "no bounds / prefix incomplete" sentinel, not a count: the index stays
-                                //unavailable, so reads keep using the value walk (case Value:) and the throttle at
-                                //the top of this method retries once demand has built the missing segment
-                                return;
-                            }
-                            synchronized (precedingValueCountCache) {
-                                lookupByIndexAvailable = true;
-                            }
-                        } catch (final Throwable t) {
-                            if (Throwables.isCausedByInterrupt(t)) {
-                                //ignore
-                                return;
-                            } else {
-                                throw t;
-                            }
+            final Future<?> future = lookupByIndexAvailableFuture;
+            schedulePossible = future == null || future.isDone();
+        } finally {
+            lookupByIndexAvailableLock.unlock();
+        }
+        if (!schedulePossible) {
+            return false;
+        }
+        final FDate lastAvailableSegmentTo = getLastAvailableSegmentTo(key, null);
+        if (lastAvailableSegmentTo == null) {
+            return false;
+        }
+        lookupByIndexAvailableLock.lock();
+        try {
+            if (lookupByIndexAvailable) {
+                return true;
+            }
+            if (lookupByIndexAvailableFutureDisabled) {
+                return false;
+            }
+            final Future<?> future = lookupByIndexAvailableFuture;
+            if (future != null && !future.isDone()) {
+                return false;
+            }
+            final long currentNanos = FDateNanos.elapsedNanos();
+            if (TimeSeriesProperties.ACQUIRE_UPDATE_LOCK_TIMEOUT
+                    .isGreaterThanNanos(currentNanos - lookupByIndexAvailableFutureLastRunNanos)) {
+                return false;
+            }
+            lookupByIndexAvailableFutureLastRunNanos = currentNanos;
+            lookupByIndexAvailableFuture = LOAD_INDEX_EXECUTOR.submit(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        final ISegmentFinder segmentFinder = getSegmentFinder(key);
+                        final TimeRange lastAvailableSegment = segmentFinder.getCacheQueryWithFuture()
+                                .getValue(lastAvailableSegmentTo.addPicoseconds(-1));
+                        final long prefixValueCount = getPrecedingValueCount(
+                                new SegmentedKey<K>(key, lastAvailableSegment));
+                        if (prefixValueCount < 0L) {
+                            //-1L is the "no bounds / prefix incomplete" sentinel, not a count: the index stays
+                            //unavailable, so reads keep using the value walk (case Value:) and the throttle at
+                            //the top of this method retries once demand has built the missing segment
+                            return;
+                        }
+                        lookupByIndexAvailable = true;
+                    } catch (final Throwable t) {
+                        if (Throwables.isCausedByInterrupt(t)) {
+                            //ignore
+                            return;
+                        } else {
+                            throw t;
                         }
                     }
-                });
-            }
+                }
+            });
+        } finally {
+            lookupByIndexAvailableLock.unlock();
         }
         return lookupByIndexAvailable;
     }
@@ -2140,7 +2168,13 @@ public abstract class ASegmentedTimeSeriesLookupStorageCache<K, V> implements Cl
     @Override
     public void close() {
         lookupByIndexAvailableFutureDisabled = true;
-        final Future<?> future = lookupByIndexAvailableFuture;
+        final Future<?> future;
+        lookupByIndexAvailableLock.lock();
+        try {
+            future = lookupByIndexAvailableFuture;
+        } finally {
+            lookupByIndexAvailableLock.unlock();
+        }
         if (future != null) {
             future.cancel(true);
         }

@@ -57,6 +57,7 @@ import de.invesdwin.context.persistence.timeseriesdb.updater.TimeSeriesUpdateTra
 import de.invesdwin.context.system.properties.ICloseableProperties;
 import de.invesdwin.util.collections.Collections;
 import de.invesdwin.util.collections.eviction.EvictionMode;
+import de.invesdwin.util.collections.factory.ILockCollectionFactory;
 import de.invesdwin.util.collections.iterable.ACloseableIterator;
 import de.invesdwin.util.collections.iterable.ATransformingIterator;
 import de.invesdwin.util.collections.iterable.EmptyCloseableIterator;
@@ -202,6 +203,8 @@ public class TimeSeriesLookupStorageCache<K, V> {
      * through to disk is still better for increased parallelity and for not having to iterate through each element of
      * the other hashkeys.
      */
+    private final ILock allRangeKeysInitLock = ILockCollectionFactory.getInstance(true)
+            .newLock(TimeSeriesLookupStorageCache.class.getSimpleName() + "_allRangeKeysInitLock");
     private final MutableSoftReference<ArrayFileBufferCacheResult<MemoryFileSummary>> cachedAllRangeKeys = new MutableSoftReference<ArrayFileBufferCacheResult<MemoryFileSummary>>(
             null);
     private final Log log = new Log(this);
@@ -347,7 +350,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     }
 
     public MemoryFileSummary getLastRangeKey() {
-        final List<MemoryFileSummary> list = getAllRangeKeys(DisabledLock.INSTANCE).getList();
+        final List<MemoryFileSummary> list = getAllRangeKeys().getList();
         if (list.isEmpty()) {
             return null;
         } else {
@@ -356,7 +359,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     }
 
     public MemoryFileSummary getLatestRangeKeyCompleteOnly() {
-        final List<MemoryFileSummary> list = getAllRangeKeys(DisabledLock.INSTANCE).getList();
+        final List<MemoryFileSummary> list = getAllRangeKeys().getList();
         if (list.isEmpty()) {
             return null;
         } else {
@@ -408,7 +411,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
                     }
 
                     private ICloseableIterator<MemoryFileSummary> getRangeKeys(final FDate from, final FDate to) {
-                        final ArrayFileBufferCacheResult<MemoryFileSummary> rangeSource = getAllRangeKeys(readLock);
+                        final ArrayFileBufferCacheResult<MemoryFileSummary> rangeSource = getAllRangeKeys();
                         final ICloseableIterator<MemoryFileSummary> rangeFiltered = rangeSource
                                 .iterator(MemoryFileSummary::getFirstValueEndTime, from, to);
                         if (skipFileFunction != null) {
@@ -455,7 +458,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     }
 
     private MemoryFileSummary getLatestRangeKey(final FDate key) {
-        final ArrayFileBufferCacheResult<MemoryFileSummary> allRangeKeys = getAllRangeKeys(DisabledLock.INSTANCE);
+        final ArrayFileBufferCacheResult<MemoryFileSummary> allRangeKeys = getAllRangeKeys();
         return allRangeKeys.getLatestValueOrFallback(MemoryFileSummary::getFirstValueEndTime, key);
     }
 
@@ -464,7 +467,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     }
 
     private MemoryFileSummary newLatestRangeKeyIndex(final long key) {
-        final ArrayList<MemoryFileSummary> rows = getAllRangeKeys(DisabledLock.INSTANCE).getList();
+        final ArrayList<MemoryFileSummary> rows = getAllRangeKeys().getList();
         if (rows.isEmpty()) {
             return null;
         }
@@ -527,7 +530,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
 
                     private ICloseableIterator<MemoryFileSummary> getRangeKeysReverse(final FDate from,
                             final FDate to) {
-                        final ArrayFileBufferCacheResult<MemoryFileSummary> rangeSource = getAllRangeKeys(readLock);
+                        final ArrayFileBufferCacheResult<MemoryFileSummary> rangeSource = getAllRangeKeys();
                         final ICloseableIterator<MemoryFileSummary> rangeFiltered = rangeSource
                                 .reverseIterator(MemoryFileSummary::getFirstValueEndTime, from, to);
                         if (skipFileFunction != null) {
@@ -728,7 +731,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     public V getFirstValue() {
         Optional<V> cachedFirstValueCopy = cachedFirstValue;
         if (cachedFirstValueCopy == null) {
-            final ArrayList<? extends MemoryFileSummary> list = getAllRangeKeys(DisabledLock.INSTANCE).getList();
+            final ArrayList<? extends MemoryFileSummary> list = getAllRangeKeys().getList();
             if (list.isEmpty()) {
                 cachedFirstValueCopy = Optional.empty();
             } else {
@@ -749,7 +752,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     public V getLastValue() {
         Optional<V> cachedLastValueCopy = cachedLastValue;
         if (cachedLastValueCopy == null) {
-            final ArrayList<? extends MemoryFileSummary> list = getAllRangeKeys(DisabledLock.INSTANCE).getList();
+            final ArrayList<? extends MemoryFileSummary> list = getAllRangeKeys().getList();
             if (list.isEmpty()) {
                 cachedLastValueCopy = Optional.empty();
             } else {
@@ -804,7 +807,12 @@ public class TimeSeriesLookupStorageCache<K, V> {
     }
 
     private void invalidateMetadataAndLookups() {
-        cachedAllRangeKeys.set(null);
+        allRangeKeysInitLock.lock();
+        try {
+            cachedAllRangeKeys.set(null);
+        } finally {
+            allRangeKeysInitLock.unlock();
+        }
         cachedFirstValue = null;
         cachedLastValue = null;
         cachedSize = -1L;
@@ -936,7 +944,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
     public long size() {
         long cachedSizeCopy = cachedSize;
         if (cachedSizeCopy == -1L) {
-            final ArrayList<? extends MemoryFileSummary> list = getAllRangeKeys(DisabledLock.INSTANCE).getList();
+            final ArrayList<? extends MemoryFileSummary> list = getAllRangeKeys().getList();
             if (list.isEmpty()) {
                 cachedSizeCopy = 0;
             } else {
@@ -1522,10 +1530,10 @@ public class TimeSeriesLookupStorageCache<K, V> {
         }
     }
 
-    private ArrayFileBufferCacheResult<MemoryFileSummary> getAllRangeKeys(final ILock readLock) {
+    private ArrayFileBufferCacheResult<MemoryFileSummary> getAllRangeKeys() {
         ArrayFileBufferCacheResult<MemoryFileSummary> cachedAllRangeKeysCopy = cachedAllRangeKeys.get();
         if (cachedAllRangeKeysCopy == null) {
-            readLock.lock();
+            allRangeKeysInitLock.lock();
             try {
                 cachedAllRangeKeysCopy = cachedAllRangeKeys.get();
                 if (cachedAllRangeKeysCopy == null) {
@@ -1540,7 +1548,7 @@ public class TimeSeriesLookupStorageCache<K, V> {
                     }
                 }
             } finally {
-                readLock.unlock();
+                allRangeKeysInitLock.unlock();
             }
         }
         return cachedAllRangeKeysCopy;

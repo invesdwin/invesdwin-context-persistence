@@ -32,7 +32,7 @@ public final class ThresholdDiskPrimitiveArrayAllocatorFactory implements IPrimi
     private final String name;
 
     @GuardedBy("this")
-    private ThresholdDiskPrimitiveArrayAllocator allocator;
+    private volatile ThresholdDiskPrimitiveArrayAllocator allocator;
 
     private ThresholdDiskPrimitiveArrayAllocatorFactory(final String name) {
         this.name = name;
@@ -60,14 +60,17 @@ public final class ThresholdDiskPrimitiveArrayAllocatorFactory implements IPrimi
 
     @Override
     public IPrimitiveArrayAllocator newInstance() {
-        if (allocator == null) {
+        ThresholdDiskPrimitiveArrayAllocator copy = allocator;
+        if (copy == null) {
             synchronized (this) {
-                if (allocator == null) {
-                    allocator = new ThresholdDiskPrimitiveArrayAllocator(name);
+                copy = allocator;
+                if (copy == null) {
+                    copy = new ThresholdDiskPrimitiveArrayAllocator(name);
+                    allocator = copy;
                 }
             }
         }
-        return allocator;
+        return copy;
     }
 
     @Override

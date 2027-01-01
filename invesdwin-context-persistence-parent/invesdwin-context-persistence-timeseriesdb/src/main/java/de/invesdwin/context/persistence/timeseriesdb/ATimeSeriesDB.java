@@ -68,7 +68,7 @@ public abstract class ATimeSeriesDB<K, V> implements ITimeSeriesDBInternals<K, V
     };
     private final Object storageLock = new Object();
     @GuardedBy("storageLock")
-    private TimeSeriesStorage storage;
+    private volatile TimeSeriesStorage storage;
     private final AtomicInteger lastResetIndex = new AtomicInteger();
 
     public ATimeSeriesDB(final String name) {
@@ -124,6 +124,10 @@ public abstract class ATimeSeriesDB<K, V> implements ITimeSeriesDBInternals<K, V
     }
 
     public TimeSeriesStorage getStorage() {
+        final TimeSeriesStorage current = storage;
+        if (current != null) {
+            return current;
+        }
         synchronized (storageLock) {
             if (storage == null) {
                 storage = corruptionHandlingNewStorage();
