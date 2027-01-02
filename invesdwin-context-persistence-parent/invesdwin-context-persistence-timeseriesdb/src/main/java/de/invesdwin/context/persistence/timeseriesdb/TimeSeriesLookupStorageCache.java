@@ -787,6 +787,16 @@ public class TimeSeriesLookupStorageCache<K, V> {
     }
 
     /**
+     * Discards the persistent lookup partitions together with this wrapper's in-memory metadata and lookup index
+     * caches, so a consumer cannot observe indices computed by an earlier consumer even when this cache instance is
+     * reused by the resolver. Payload result entries remain valid because stored rows were not changed.
+     */
+    public synchronized void resetLookupPartitions() {
+        storage.resetLookupPartitions(hashKey);
+        invalidateMetadataAndLookups();
+    }
+
+    /**
      * Full reset: the payload entries in FileBufferCache and the per-key result cache are dropped along with all
      * metadata/lookup state. Call on deleteAll/deleteRange, or after a publish that rewrote the chain or replaced its tail
      * record (the payload summaries those cached entries name are then gone).
