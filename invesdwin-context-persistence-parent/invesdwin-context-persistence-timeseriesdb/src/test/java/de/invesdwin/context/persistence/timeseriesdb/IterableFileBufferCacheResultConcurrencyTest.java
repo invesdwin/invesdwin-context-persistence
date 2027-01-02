@@ -18,6 +18,7 @@ import de.invesdwin.util.collections.iterable.ICloseableIterator;
 import de.invesdwin.util.collections.iterable.IReverseCloseableIterable;
 import de.invesdwin.util.time.date.FDate;
 import de.invesdwin.util.time.date.FDateBuilder;
+import de.invesdwin.util.time.date.millis.FDateNanos;
 
 /**
  * The per-key result cache and the FileBufferCache fallback can make one IterableFileBufferCacheResult instance visible
@@ -43,14 +44,14 @@ public class IterableFileBufferCacheResultConcurrencyTest extends ATest {
         final AtomicBoolean stop = new AtomicBoolean(false);
         final AtomicReference<String> failure = new AtomicReference<>();
         final Thread[] threads = new Thread[THREAD_COUNT];
-        final long deadline = System.nanoTime() + 2_000_000_000L;
+        final long deadline = FDateNanos.elapsedNanos() + 2_000_000_000L;
         for (int t = 0; t < threads.length; t++) {
             final int threadId = t;
             threads[t] = new Thread(() -> {
                 try {
                     start.await();
                     int iteration = 0;
-                    while (!stop.get() && System.nanoTime() < deadline) {
+                    while (!stop.get() && FDateNanos.elapsedNanos() < deadline) {
                         final int indexByIndex = (iteration * 5 + threadId * 3) % VALUE_COUNT;
                         final int indexByDate = (iteration * 7 + threadId * 5) % VALUE_COUNT;
                         if (iteration % 2 == 0) {

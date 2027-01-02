@@ -4,6 +4,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -12,6 +13,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import org.junit.jupiter.api.Test;
 
 import de.invesdwin.context.ContextProperties;
+import de.invesdwin.context.integration.persistentmap.APersistentMap;
 import de.invesdwin.context.integration.persistentmap.IPersistentMapFactory;
 import de.invesdwin.context.persistence.chronicle.PersistentChronicleMapFactory;
 import de.invesdwin.context.persistence.timeseriesdb.directory.TimeSeriesDirectory;
@@ -445,6 +447,71 @@ public class LookupStoragePartitionTest extends ATest {
             storage.close();
             Files.deleteQuietly(sharedDirectory);
             Files.deleteQuietly(perNodeDirectory);
+        }
+    }
+
+    /**
+     * Reset waits for an active reader holding the lookup partition lock instead of deferring deletion, then drops
+     * that partition's entries from memory and disk while the other key keeps its cached partition.
+     */
+    @Test
+    public void resetPartitionBlocksOnActiveReaderAndPurgesPersistedEntries() throws Exception {
+        final File caseDirectory = new File(baseDirectory, "blocking-reset-chronicle");
+        Files.deleteQuietly(caseDirectory);
+        Files.forceMkdir(caseDirectory);
+        final ITimeSeriesBaseDirectory base = new TimeSeriesBaseDirectory(caseDirectory);
+        final TimeSeriesDirectory directory = new TimeSeriesDirectory(base, "lookup");
+        final TimeSeriesStorage storage = newStorage(CHRONICLE, directory);
+        final FDate d1 = FDateBuilder.newDate(2024, 6, 1);
+        final Map<String, AtomicInteger> calls = newCalls();
+        try {
+            assertValue("A1", latest(storage, "A", d1, "A1", calls));
+            assertValue("B1", latest(storage, "B", d1, "B1", calls));
+            final java.lang.reflect.Field mapField = TimeSeriesStorage.class
+                    .getDeclaredField("latestValueLookupTables");
+            mapField.setAccessible(true);
+            final Map<?, ?> partitions = (Map<?, ?>) mapField.get(storage);
+            final APersistentMap<?, ?> partitionA = (APersistentMap<?, ?>) partitions
+                    .get(Files.normalizeFileName("A"));
+            final Map<?, ?> readerDelegate = partitionA.getPreLockedDelegate();
+            Assertions.checkNotNull(readerDelegate, "partition read lock must be held");
+            final CountDownLatch resetStarted = new CountDownLatch(1);
+            final CountDownLatch resetDone = new CountDownLatch(1);
+            final Thread resetThread = new Thread(() -> {
+                resetStarted.countDown();
+                storage.resetLookupPartitions("A");
+                resetDone.countDown();
+            }, "lookup-partition-reset");
+            resetThread.start();
+            resetStarted.await();
+            Thread.sleep(50L);
+            Assertions.assertThat(resetDone.getCount()).as("reset must wait for the active partition reader")
+                    .isEqualTo(1);
+            partitionA.getReadLock().unlock();
+            resetThread.join(10L * 1000L);
+            Assertions.assertThat(resetThread.isAlive()).as("reset thread completes after reader unlock").isFalse();
+            callsReset(calls);
+            assertValue("B1", latest(storage, "B", d1, "B1", calls));
+            Assertions.assertThat(calls.get("B1").get()).as("B partition stays cached").isZero();
+            assertValue("A1", latest(storage, "A", d1, "A1", calls));
+            Assertions.assertThat(calls.get("A1").get()).as("A partition reloads after blocking reset")
+                    .isEqualTo(1);
+            storage.resetLookupPartitions("A");
+        } finally {
+            storage.close();
+        }
+        final TimeSeriesStorage reopened = newStorage(CHRONICLE, new TimeSeriesDirectory(base, "lookup"));
+        try {
+            callsReset(calls);
+            assertValue("A1", latest(reopened, "A", d1, "A1", calls));
+            assertValue("B1", latest(reopened, "B", d1, "B1", calls));
+            Assertions.assertThat(calls.get("A1").get()).as("A partition file was discarded from disk")
+                    .isEqualTo(1);
+            Assertions.assertThat(calls.get("B1").get()).as("B partition persisted and reloads without supplier")
+                    .isZero();
+        } finally {
+            reopened.close();
+            Files.deleteQuietly(caseDirectory);
         }
     }
 

@@ -392,6 +392,35 @@ public class TimeSeriesStorage {
         }
     }
 
+    /**
+     * Drops this hash key's lookup partitions while blocking active partition readers. Unsupported-removal map types
+     * defer {@link APersistentMap#deleteTable()} when its non-blocking write lock fails, which leaves stale entries for
+     * the next consumer; closing first waits out active reads and deleting the partition also removes its disk file.
+     */
+    public void resetLookupPartitions(final String hashKey) {
+        final String normalizedHashKey = partitionKey(hashKey);
+        resetLookupPartition(latestValueLookupTables, normalizedHashKey,
+                () -> newLatestValueLookupTable(normalizedHashKey));
+        resetLookupPartition(nextValueLookupTables, normalizedHashKey,
+                () -> newNextValueLookupTable(normalizedHashKey));
+        resetLookupPartition(previousValueLookupTables, normalizedHashKey,
+                () -> newPreviousValueLookupTable(normalizedHashKey));
+    }
+
+    private <K, V> void resetLookupPartition(final Map<String, APersistentMap<K, V>> partitions,
+            final String normalizedHashKey, final Supplier<APersistentMap<K, V>> partitionFactory) {
+        synchronized (partitions) {
+            APersistentMap<K, V> partition = partitions.remove(normalizedHashKey);
+            if (partition == null) {
+                partition = partitionFactory.get();
+            }
+            partition.isEmpty();
+            partition.close();
+            partition.deleteTable();
+            updateResetTable(partition);
+        }
+    }
+
     public SingleValue getOrLoad_latestValueLookupTable(final String hashKey, final int version, final int indexNumber,
             final FDate key, final Supplier<SingleValue> loadable) {
         return getLatestValueLookupTable(hashKey)
